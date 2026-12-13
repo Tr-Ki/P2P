@@ -1,6 +1,7 @@
 import { SIGNALING_CONFIG } from '/config/ice.config.js';
 import { PeerChatManager } from './chat.js';
 import { decodeManualBundle, encodeManualBundle, waitForIceGatheringComplete } from './manual.js';
+import { ServerlessSignalClient } from './serverless-signal.js';
 import {
   extractFilesFromDataTransfer,
   FileTransferManager,
@@ -104,12 +105,15 @@ function drawSparkline() {
 // ==================== APP STATE ====================
 let ws = null;
 let wsReconnectTimer = null;
+let serverlessClient = null;
+let signalingMode = 'ws';
 let activeRoomCode = '';
 let roomExpiresAt = 0;
 let roomCountdownTimer = null;
 let manualModeActive = false;
 let qrScanner = null;
 let pendingSharedText = '';
+let urlLinksHandled = false;
 
 function detectDeviceType() {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
@@ -190,7 +194,10 @@ const chatManager = new PeerChatManager({
 
 const rtc = new PeerDropWebRTC({
   onSignal: (signalType, payload) => {
-    if (!manualModeActive && ws && ws.readyState === 1) {
+    if (manualModeActive) return;
+    if (signalingMode === 'serverless' && serverlessClient) {
+      serverlessClient.sendSignal(signalType, payload).catch(() => {});
+    } else if (ws && ws.readyState === 1) {
       ws.send(JSON.stringify({ type: 'signal', signalType, payload }));
     }
   },
@@ -299,6 +306,114 @@ function resolveSignalingWsUrl() {
   return `${proto}//${location.host}/ws`;
 }
 
+function handleUrlDeepLinks() {
+  if (urlLinksHandled) return;
+  urlLinksHandled = true;
+  const params = new URLSearchParams(location.search);
+  // Hỗ trợ PWA Web Share Target trên Android
+  const sUrl = params.get('shared_url') || '';
+  const sText = params.get('shared_text') || '';
+  const sTitle = params.get('shared_title') || '';
+  if (sUrl || sText || sTitle) {
+    pendingSharedText = [sTitle, sText, sUrl].filter(Boolean).join(' — ');
+  }
+
+  const sharedRoom = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  if (sharedRoom.length === 6 && !activeRoomCode) {
+    $('joinCodeInput').value = sharedRoom;
+    history.replaceState({}, '', location.pathname);
+    joinRoomWithCode(sharedRoom);
+  }
+}
+
+async function initServerlessSignaling() {
+  signalingMode = 'serverless';
+  const hint = $('nearbyHintText');
+  if (hint && !$('nearbyPeersList').children.length) {
+    hint.textContent =
+      'Radar tự tìm cùng Wi-Fi cần Node.js local (npm start). Trên Vercel, tạo mã phòng & QR hoạt động trực tiếp qua Signaling Serverless mã hóa AES-256-GCM.';
+  }
+
+  if (!serverlessClient) {
+    serverlessClient = new ServerlessSignalClient({
+      onStatusChange: (state, label) => {
+        setSignalStatus(state, label);
+      },
+      onMessage: handleSignalingMessage,
+    });
+  }
+
+  const ok = await serverlessClient.connect();
+  if (ok) {
+    handleUrlDeepLinks();
+  }
+}
+
+async function handleSignalingMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  if (msg.type === 'error') {
+    showToast(msg.message);
+    return;
+  }
+
+  if (msg.type === 'nearby_peers') {
+    renderNearbyPeers(msg.peers);
+    return;
+  }
+
+  if (msg.type === 'room_created') {
+    activeRoomCode = msg.code;
+    roomExpiresAt = msg.expiresAt;
+    $('createInitialBox').classList.add('hidden');
+    $('waitingBox').classList.remove('hidden');
+    $('roomCodeDisplay').textContent = msg.code;
+
+    const shareUrl = `${location.origin}/?room=${msg.code}`;
+    if (window.QRCode?.toCanvas) {
+      window.QRCode.toCanvas($('roomQrCanvas'), shareUrl, { width: 176, margin: 1 });
+    }
+    startRoomCountdown();
+    return;
+  }
+
+  if (msg.type === 'peer_joined') {
+    manualModeActive = false;
+    clearInterval(roomCountdownTimer);
+    showConnectedWorkspace(msg.peerName);
+    await rtc.start(true);
+    return;
+  }
+
+  if (msg.type === 'room_joined') {
+    manualModeActive = false;
+    activeRoomCode = msg.code;
+    showConnectedWorkspace(msg.peerName);
+    await rtc.start(false);
+    return;
+  }
+
+  if (msg.type === 'signal') {
+    await rtc.handleSignal(msg.signalType, msg.payload);
+    return;
+  }
+
+  if (msg.type === 'room_expired') {
+    showToast(msg.message || 'Mã phòng đã hết hạn.');
+    if ($('connectedScreen').classList.contains('hidden')) {
+      showPairingScreen();
+    }
+    return;
+  }
+
+  if (msg.type === 'peer_left') {
+    showToast('Thiết bị bên kia đã rời phòng.');
+    rtc.close(true);
+    transferManager.reset();
+    showPairingScreen();
+  }
+}
+
 function connectSignaling() {
   clearTimeout(wsReconnectTimer);
   const wsUrl = resolveSignalingWsUrl();
@@ -307,34 +422,25 @@ function connectSignaling() {
     !SIGNALING_CONFIG?.WS_URL &&
     !new URLSearchParams(location.search).get('ws');
 
+  if (isVercelStaticOnly) {
+    initServerlessSignaling();
+    return;
+  }
+
+  signalingMode = 'ws';
   ws = new WebSocket(wsUrl);
 
   ws.onopen = () => {
     wsConnectAttempts = 0;
     setSignalStatus('ok', 'Signaling sẵn sàng');
     sendPresenceUpdate();
-
-    const params = new URLSearchParams(location.search);
-    // Hỗ trợ PWA Web Share Target trên Android
-    const sUrl = params.get('shared_url') || '';
-    const sText = params.get('shared_text') || '';
-    const sTitle = params.get('shared_title') || '';
-    if (sUrl || sText || sTitle) {
-      pendingSharedText = [sTitle, sText, sUrl].filter(Boolean).join(' — ');
-    }
-
-    const sharedRoom = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
-    if (sharedRoom.length === 6 && !activeRoomCode) {
-      $('joinCodeInput').value = sharedRoom;
-      history.replaceState({}, '', location.pathname);
-      joinRoomWithCode(sharedRoom);
-    }
+    handleUrlDeepLinks();
   };
 
   ws.onclose = () => {
     wsConnectAttempts += 1;
-    if (isVercelStaticOnly && wsConnectAttempts >= 1) {
-      setSignalStatus('error', 'Vercel Static · Dùng Ghép đôi Thủ công');
+    if (wsConnectAttempts >= 1 && !SIGNALING_CONFIG?.WS_URL && !new URLSearchParams(location.search).get('ws')) {
+      initServerlessSignaling();
       return;
     }
     setSignalStatus('error', 'Mất Signaling — đang thử lại...');
@@ -348,67 +454,7 @@ function connectSignaling() {
     } catch {
       return;
     }
-
-    if (msg.type === 'error') {
-      showToast(msg.message);
-      return;
-    }
-
-    if (msg.type === 'nearby_peers') {
-      renderNearbyPeers(msg.peers);
-      return;
-    }
-
-    if (msg.type === 'room_created') {
-      activeRoomCode = msg.code;
-      roomExpiresAt = msg.expiresAt;
-      $('createInitialBox').classList.add('hidden');
-      $('waitingBox').classList.remove('hidden');
-      $('roomCodeDisplay').textContent = msg.code;
-
-      const shareUrl = `${location.origin}/?room=${msg.code}`;
-      if (window.QRCode?.toCanvas) {
-        window.QRCode.toCanvas($('roomQrCanvas'), shareUrl, { width: 176, margin: 1 });
-      }
-      startRoomCountdown();
-      return;
-    }
-
-    if (msg.type === 'peer_joined') {
-      manualModeActive = false;
-      clearInterval(roomCountdownTimer);
-      showConnectedWorkspace(msg.peerName);
-      await rtc.start(true);
-      return;
-    }
-
-    if (msg.type === 'room_joined') {
-      manualModeActive = false;
-      activeRoomCode = msg.code;
-      showConnectedWorkspace(msg.peerName);
-      await rtc.start(false);
-      return;
-    }
-
-    if (msg.type === 'signal') {
-      await rtc.handleSignal(msg.signalType, msg.payload);
-      return;
-    }
-
-    if (msg.type === 'room_expired') {
-      showToast(msg.message || 'Mã phòng đã hết hạn.');
-      if ($('connectedScreen').classList.contains('hidden')) {
-        showPairingScreen();
-      }
-      return;
-    }
-
-    if (msg.type === 'peer_left') {
-      showToast('Thiết bị bên kia đã rời phòng.');
-      rtc.close(true);
-      transferManager.reset();
-      showPairingScreen();
-    }
+    await handleSignalingMessage(msg);
   };
 }
 
@@ -429,17 +475,22 @@ function startRoomCountdown() {
   roomCountdownTimer = setInterval(update, 1000);
 }
 
-function joinRoomWithCode(rawCode) {
+async function joinRoomWithCode(rawCode) {
   const code = String(rawCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (code.length !== 6) {
     showToast('Vui lòng nhập đủ 6 ký tự mã phòng.');
+    return;
+  }
+  const peerName = getDeviceName('Thiết bị nhận');
+  if (signalingMode === 'serverless' && serverlessClient) {
+    await serverlessClient.joinRoom(code, peerName);
     return;
   }
   if (!ws || ws.readyState !== 1) {
     showToast('Signaling chưa sẵn sàng, vui lòng đợi 1 giây.');
     return;
   }
-  ws.send(JSON.stringify({ type: 'join_room', code, name: getDeviceName('Thiết bị nhận') }));
+  ws.send(JSON.stringify({ type: 'join_room', code, name: peerName }));
 }
 
 // ==================== QR CAMERA SCANNER ====================
@@ -758,16 +809,25 @@ function bindEvents() {
     $('nearbyRadarSection').classList.add('hidden');
   });
 
-  $('createRoomBtn').addEventListener('click', () => {
+  $('createRoomBtn').addEventListener('click', async () => {
+    const hostName = getDeviceName('Thiết bị gửi');
+    if (signalingMode === 'serverless' && serverlessClient) {
+      await serverlessClient.createRoom(hostName);
+      return;
+    }
     if (!ws || ws.readyState !== 1) {
       showToast('Signaling chưa kết nối.');
       return;
     }
-    ws.send(JSON.stringify({ type: 'create_room', name: getDeviceName('Thiết bị gửi') }));
+    ws.send(JSON.stringify({ type: 'create_room', name: hostName }));
   });
 
   $('cancelRoomBtn').addEventListener('click', () => {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave_room' }));
+    if (signalingMode === 'serverless' && serverlessClient) {
+      serverlessClient.leaveRoom().catch(() => {});
+    } else if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'leave_room' }));
+    }
     showPairingScreen();
   });
 
@@ -826,7 +886,11 @@ function bindEvents() {
   );
 
   $('disconnectBtn').addEventListener('click', () => {
-    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave_room' }));
+    if (signalingMode === 'serverless' && serverlessClient) {
+      serverlessClient.leaveRoom().catch(() => {});
+    } else if (ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'leave_room' }));
+    }
     rtc.close(true);
     transferManager.reset();
     showPairingScreen();

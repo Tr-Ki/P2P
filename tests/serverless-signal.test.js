@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import test from 'node:test';
+import {
+  buildConnectPacket,
+  buildPublishPacket,
+  buildSubscribePacket,
+  decryptEnvelope,
+  deriveRoomChannel,
+  encodeVarInt,
+  encryptEnvelope,
+  parseMqttPackets,
+  ServerlessSignalClient,
+} from '../client/js/serverless-signal.js';
+
+test('MQTT varint encodes multi-byte remaining lengths cleanly', () => {
+  assert.deepEqual(encodeVarInt(0), [0]);
+  assert.deepEqual(encodeVarInt(127), [127]);
+  assert.deepEqual(encodeVarInt(128), [128, 1]);
+  assert.deepEqual(encodeVarInt(16384), [128, 128, 1]);
+});
+
+test('MQTT codec builds and parses fragmented + coalesced packets', () => {
+  const connack = new Uint8Array([0x20, 0x02, 0x00, 0x00]);
+  const suback = new Uint8Array([0x90, 0x03, 0x00, 0x01, 0x00]);
+  const pub = buildPublishPacket('peerdrop/sig/v1/test', new TextEncoder().encode('{"ok":true}'));
+
+  const connectPkt = buildConnectPacket('pd_unit01', 30);
+  assert.equal(connectPkt[0], 0x10);
+  const subPkt = buildSubscribePacket(7, 'peerdrop/sig/v1/test');
+  assert.equal(subPkt[0], 0x82);
+
+  // Combine all three frames and split awkwardly across a packet boundary
+  const stream = new Uint8Array(connack.length + suback.length + pub.length);
+  stream.set(connack, 0);
+  stream.set(suback, connack.length);
+  stream.set(pub, connack.length + suback.length);
+
+  const part1 = stream.slice(0, 12);
+  const part2 = stream.slice(12);
+
+  const r1 = parseMqttPackets(part1);
+  assert.equal(r1.packets.length, 2);
+  assert.equal(r1.packets[0].type, 'connack');
+  assert.equal(r1.packets[1].type, 'suback');
+  assert.equal(r1.packets[1].packetId, 7 - 6); // packetId 1
+
+  const merged = new Uint8Array(r1.remainder.length + part2.length);
+  merged.set(r1.remainder, 0);
+  merged.set(part2, r1.remainder.length);
+  const r2 = parseMqttPackets(merged);
+  assert.equal(r2.packets.length, 1);
+  assert.equal(r2.packets[0].type, 'publish');
+  assert.equal(r2.packets[0].topic, 'peerdrop/sig/v1/test');
+  assert.equal(new TextDecoder().decode(r2.packets[0].payload), '{"ok":true}');
+  assert.equal(r2.remainder.length, 0);
+});
+
+test('AES-GCM room signaling envelope isolates rooms cryptographically', async () => {
+  const chA = await deriveRoomChannel('AB12CD', webcrypto);
+  const chB = await deriveRoomChannel('XY98ZT', webcrypto);
+  assert.notEqual(chA.topic, chB.topic);
+
+  const sealed = await encryptEnvelope(chA.key, { kind: 'signal', sdp: 'v=0...' }, webcrypto);
+  const opened = await decryptEnvelope(chA.key, sealed, webcrypto);
+  assert.equal(opened.sdp, 'v=0...');
+
+  await assert.rejects(() => decryptEnvelope(chB.key, sealed, webcrypto));
+});
+
+test('ServerlessSignalClient completes host-guest pairing and rejects 3rd peer', async () => {
+  const subs = new Map();
+
+  class MockMqttWs {
+    constructor() {
+      this.readyState = 0;
+      this.binaryType = 'arraybuffer';
+      this.topics = new Set();
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      });
+    }
+    send(data) {
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      const type = (bytes[0] >> 4) & 0x0f;
+      if (type === 1) {
+        // CONNECT -> CONNACK
+        this._emit(new Uint8Array([0x20, 0x02, 0x00, 0x00]));
+      } else if (type === 8) {
+        // SUBSCRIBE -> SUBACK
+        const packetId = (bytes[2] << 8) | bytes[3];
+        const tLen = (bytes[4] << 8) | bytes[5];
+        const topic = new TextDecoder().decode(bytes.subarray(6, 6 + tLen));
+        this.topics.add(topic);
+        if (!subs.has(topic)) subs.set(topic, new Set());
+        subs.get(topic).add(this);
+        this._emit(new Uint8Array([0x90, 0x03, (packetId >> 8) & 0xff, packetId & 0xff, 0x00]));
+      } else if (type === 3) {
+        // PUBLISH -> fan out to topic subscribers
+        let pos = 1;
+        while ((bytes[pos++] & 128) !== 0) {}
+        const tLen = (bytes[pos] << 8) | bytes[pos + 1];
+        const topic = new TextDecoder().decode(bytes.subarray(pos + 2, pos + 2 + tLen));
+        const payload = bytes.subarray(pos + 2 + tLen);
+        const pkt = buildPublishPacket(topic, payload);
+        for (const peerWs of subs.get(topic) || []) {
+          peerWs._emit(pkt);
+        }
+      }
+    }
+    _emit(uint8) {
+      queueMicrotask(() => {
+        const copy = uint8.slice().buffer;
+        this.onmessage?.({ data: copy });
+      });
+    }
+    close() {
+      this.readyState = 3;
+      for (const topic of this.topics) subs.get(topic)?.delete(this);
+      this.onclose?.();
+    }
+  }
+
+  const hostEvents = [];
+  const guestEvents = [];
+  const intruderEvents = [];
+
+  const host = new ServerlessSignalClient({
+    brokers: ['wss://mock.local/mqtt'],
+    WebSocketImpl: MockMqttWs,
+    crypto: webcrypto,
+    onMessage: (m) => hostEvents.push(m),
+  });
+  const guest = new ServerlessSignalClient({
+    brokers: ['wss://mock.local/mqtt'],
+    WebSocketImpl: MockMqttWs,
+    crypto: webcrypto,
+    onMessage: (m) => guestEvents.push(m),
+  });
+  const intruder = new ServerlessSignalClient({
+    brokers: ['wss://mock.local/mqtt'],
+    WebSocketImpl: MockMqttWs,
+    crypto: webcrypto,
+    onMessage: (m) => intruderEvents.push(m),
+  });
+
+  await host.createRoom('Host PC');
+  const created = hostEvents.find((e) => e.type === 'room_created');
+  assert.ok(created && created.code.length === 6);
+
+  await guest.joinRoom(created.code, 'Guest Phone');
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.ok(hostEvents.some((e) => e.type === 'peer_joined' && e.peerName === 'Guest Phone'));
+  assert.ok(guestEvents.some((e) => e.type === 'room_joined' && e.code === created.code));
+
+  await host.sendSignal('offer', { type: 'offer', sdp: 'fake-offer' });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.ok(
+    guestEvents.some((e) => e.type === 'signal' && e.signalType === 'offer' && e.payload.sdp === 'fake-offer')
+  );
+
+  await intruder.joinRoom(created.code, 'Third Device');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(intruderEvents.some((e) => e.type === 'error' && e.message.includes('đủ 2 thiết bị')));
+
+  clearTimeout(host.joinTimeoutTimer);
+  clearTimeout(guest.joinTimeoutTimer);
+  clearTimeout(intruder.joinTimeoutTimer);
+  host._teardownSocket();
+  guest._teardownSocket();
+  intruder._teardownSocket();
+});

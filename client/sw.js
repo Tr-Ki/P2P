@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peerdrop-shell-v2';
+const CACHE_NAME = 'peerdrop-shell-v3';
 const ASSETS = [
   '/',
   '/index.html',
@@ -8,6 +8,7 @@ const ASSETS = [
   '/js/transfer.js',
   '/js/chat.js',
   '/js/manual.js',
+  '/js/serverless-signal.js',
   '/js/sha256.js',
   '/js/hash.worker.js',
   '/config/ice.config.js',
