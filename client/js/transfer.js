@@ -1,5 +1,8 @@
 import { TRANSFER_CONFIG } from '/config/ice.config.js';
+import { inferMimeFromName } from './mime.js';
 import { Sha256Stream } from './sha256.js';
+
+export { inferMimeFromName };
 
 export function formatBytes(bytes) {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
@@ -228,6 +231,9 @@ export class FileTransferManager {
       const displayName = entry.displayName || file.name;
       const id = `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
       const fileSeq = this.nextFileSeq++;
+      const mime = inferMimeFromName(displayName, file.type);
+      const isPreviewable = (mime.startsWith('image/') || mime.startsWith('video/')) && file.size < 40 * 1024 * 1024;
+      const previewUrl = isPreviewable && typeof URL?.createObjectURL === 'function' ? URL.createObjectURL(file) : null;
       const item = {
         id,
         fileSeq,
@@ -235,7 +241,7 @@ export class FileTransferManager {
         file,
         name: displayName,
         size: file.size,
-        mime: file.type || 'application/octet-stream',
+        mime,
         transferred: 0,
         pct: 0,
         speedBps: 0,
@@ -246,6 +252,7 @@ export class FileTransferManager {
         sha256: null,
         hashMatch: null,
         downloadUrl: null,
+        previewUrl,
         storageMode: 'stream',
         resumeWaiter: null,
       };
@@ -509,6 +516,7 @@ export class FileTransferManager {
       void this._acquireWakeLock();
       const rawName = String(msg.name || 'peerdrop_file');
       const baseName = sanitizeFilename(rawName.split('/').pop());
+      const resolvedMime = inferMimeFromName(baseName, msg.mime);
       const item = {
         id: msg.id,
         fileSeq: Number(msg.fileSeq || 0),
@@ -516,7 +524,7 @@ export class FileTransferManager {
         name: sanitizeFilename(rawName),
         baseName,
         size: Number(msg.size || 0),
-        mime: msg.mime || 'application/octet-stream',
+        mime: resolvedMime,
         transferred: 0,
         pct: 0,
         speedBps: 0,
@@ -711,6 +719,7 @@ export class FileTransferManager {
     for (const item of this.transfers.values()) {
       this.hashBridge.dispose(item.id);
       if (item.downloadUrl) URL.revokeObjectURL(item.downloadUrl);
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       if (item.writable) item.writable.abort().catch(() => {});
       item.pendingChunks?.clear();
     }

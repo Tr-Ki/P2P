@@ -19,7 +19,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Orbitron:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/css/style.css" />
@@ -28,19 +28,24 @@
     <div class="aurora-backdrop" aria-hidden="true">
       <div class="aurora-orb aurora-orb-1"></div>
       <div class="aurora-orb aurora-orb-2"></div>
+      <div class="aurora-orb aurora-orb-3"></div>
+      <div class="hud-horizon-grid"></div>
     </div>
 
     <div class="app-shell">
       <!-- Top Bar -->
       <header class="topbar">
         <div class="brand">
-          <img src="/icon.svg" alt="PeerDrop" class="brand-logo" />
+          <div class="brand-logo-wrap">
+            <img src="/icon.svg" alt="PeerDrop" class="brand-logo" />
+            <span class="brand-logo-pulse" aria-hidden="true"></span>
+          </div>
           <div>
             <h1 class="brand-title">
-              <span>PeerDrop</span>
-              <span class="pro-chip mono">4-LANE P2P</span>
+              <span class="brand-name-hud">PeerDrop</span>
+              <span class="pro-chip mono">4-LANE QUANTUM P2P</span>
             </h1>
-            <p class="brand-sub">WebRTC trực tiếp · Streaming ≥1GB · Dữ liệu không qua server</p>
+            <p class="brand-sub">WebRTC Direct Mesh · Streaming ≥1GB · AES-256-GCM / DTLS Zero-Server</p>
           </div>
         </div>
 
@@ -130,9 +135,17 @@
               </div>
 
               <div id="waitingBox" class="waiting-box hidden">
+                <div class="waiting-hud-label mono">CHANNEL LOCKED · ENCRYPTED LINK</div>
                 <div class="room-code-display mono" id="roomCodeDisplay">------</div>
-                <div class="qr-frame">
-                  <canvas id="roomQrCanvas" aria-label="Mã QR vào phòng"></canvas>
+                <div class="qr-hud-shell">
+                  <span class="hud-corner tl" aria-hidden="true"></span>
+                  <span class="hud-corner tr" aria-hidden="true"></span>
+                  <span class="hud-corner bl" aria-hidden="true"></span>
+                  <span class="hud-corner br" aria-hidden="true"></span>
+                  <div class="qr-frame">
+                    <canvas id="roomQrCanvas" aria-label="Mã QR vào phòng"></canvas>
+                    <div class="qr-scan-beam" aria-hidden="true"></div>
+                  </div>
                 </div>
                 <p id="roomTimerText" style="margin:0;font-size:12px;color:var(--text-muted);">
                   Đang chờ thiết bị thứ 2 kết nối (còn 10:00)...
@@ -297,15 +310,29 @@
                     Kết nối với <strong id="remotePeerName">Thiết bị đối tác</strong> · Hỗ trợ nhiều file, kéo cả thư mục &amp; file ≥ 1GB.
                   </p>
                 </div>
-                <button type="button" class="btn btn-outline btn-sm" id="pickFolderSendBtn">
-                  <span>Chọn thư mục</span>
-                </button>
+                <div class="row-gap">
+                  <div class="lane-hud" id="laneConduitHud" title="Trạng thái 4 kênh DataChannel song song">
+                    <span class="lane-node mono active" data-lane="0">L1</span>
+                    <span class="lane-node mono active" data-lane="1">L2</span>
+                    <span class="lane-node mono active" data-lane="2">L3</span>
+                    <span class="lane-node mono active" data-lane="3">L4</span>
+                  </div>
+                  <button type="button" class="btn btn-outline btn-sm" id="pickFolderSendBtn">
+                    <span>Chọn thư mục</span>
+                  </button>
+                </div>
               </div>
 
               <div class="dropzone" id="fileDropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc bấm để chọn nhiều file">
-                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2" style="margin-bottom:8px;" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"/>
-                </svg>
+                <span class="hud-corner tl" aria-hidden="true"></span>
+                <span class="hud-corner tr" aria-hidden="true"></span>
+                <span class="hud-corner bl" aria-hidden="true"></span>
+                <span class="hud-corner br" aria-hidden="true"></span>
+                <div class="dropzone-core-icon" aria-hidden="true">
+                  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2">
+                    <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"/>
+                  </svg>
+                </div>
                 <div style="font-weight:600;margin-bottom:4px;">Kéo thả nhiều file / thư mục vào đây hoặc bấm để chọn</div>
                 <div style="font-size:12px;color:var(--text-muted);">
                   4 kênh DataChannel song song mã hóa DTLS, đọc trước 1MB &amp; băm SHA-256 trên Web Worker
@@ -395,6 +422,21 @@
             Mở menu <strong>⋮</strong> góc phải → chọn <strong>Cài đặt ứng dụng (Install app)</strong>. Sau khi cài, bạn có thể bấm <em>Chia sẻ → PeerDrop</em> từ bất kỳ app nào!
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- Media Preview Lightbox Modal -->
+    <div id="mediaLightboxModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
+      <div class="modal-card modal-lightbox">
+        <div class="row-gap" style="justify-content:space-between;">
+          <h3 id="lightboxTitle" class="mono" style="margin:0;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Xem trước Media</h3>
+          <div class="row-gap">
+            <a id="lightboxDownloadBtn" class="btn btn-accent btn-sm" style="text-decoration:none;" download>Tải về máy</a>
+            <button type="button" class="btn btn-outline btn-sm" id="closeLightboxBtn">Đóng</button>
+          </div>
+        </div>
+        <div id="lightboxMediaMount" class="lightbox-mount"></div>
+        <div id="lightboxMetaText" class="mono" style="font-size:11px;color:var(--text-muted);"></div>
       </div>
     </div>
 

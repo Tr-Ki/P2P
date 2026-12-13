@@ -90,6 +90,10 @@ function drawSparkline() {
   ctx.clearRect(0, 0, w, h);
 
   const maxVal = Math.max(1, ...speedHistory);
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0, 'rgba(0, 229, 255, 0.36)');
+  grad.addColorStop(1, 'rgba(0, 229, 255, 0.0)');
+
   ctx.beginPath();
   for (let i = 0; i < speedHistory.length; i++) {
     const x = (i / (speedHistory.length - 1)) * w;
@@ -97,9 +101,15 @@ function drawSparkline() {
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 1.8;
+  ctx.strokeStyle = '#00e5ff';
+  ctx.lineWidth = 2;
   ctx.stroke();
+
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
 }
 
 // ==================== APP STATE ====================
@@ -218,6 +228,7 @@ const rtc = new PeerDropWebRTC({
     const rttText = rttMs !== null ? ` · ${rttMs}ms` : '';
     const lanesText = openLanes ? ` · ${openLanes} Lanes` : '';
     $('transportStatsPill').textContent = `${pathName} · ${String(protocol).toUpperCase()}${rttText}${lanesText}`;
+    updateLaneConduitHud(openLanes || 0);
     if (mbps > 0.05) {
       pushThroughputSample((mbps * 1_000_000) / 8);
     }
@@ -606,8 +617,46 @@ async function handleManualApplyAnswer() {
   }
 }
 
+function updateLaneConduitHud(openLanes) {
+  const hud = $('laneConduitHud');
+  if (!hud) return;
+  const hasActive = Array.from(transferManager.transfers.values()).some((t) => t.status === 'active');
+  hud.querySelectorAll('.lane-node').forEach((node, idx) => {
+    const isOpen = idx < openLanes;
+    node.classList.toggle('active', isOpen);
+    node.classList.toggle('streaming', isOpen && hasActive);
+  });
+}
+
+function openMediaLightbox(tx, mediaUrl) {
+  const mount = $('lightboxMediaMount');
+  mount.textContent = '';
+  const el = document.createElement(tx.mime.startsWith('image/') ? 'img' : 'video');
+  el.src = mediaUrl;
+  if (tx.mime.startsWith('video/')) {
+    el.controls = true;
+    el.autoplay = true;
+  } else {
+    el.alt = tx.name;
+  }
+  mount.appendChild(el);
+  $('lightboxTitle').textContent = tx.baseName || tx.name;
+  const dlBtn = $('lightboxDownloadBtn');
+  dlBtn.href = mediaUrl;
+  dlBtn.download = tx.baseName || tx.name;
+  const hashNote = tx.sha256 ? ` · SHA-256: ${tx.sha256.slice(0, 12)}...` : '';
+  $('lightboxMetaText').textContent = `${formatBytes(tx.size)} · ${tx.mime}${hashNote}`;
+  $('mediaLightboxModal').classList.remove('hidden');
+}
+
+function closeMediaLightbox() {
+  $('mediaLightboxModal').classList.add('hidden');
+  $('lightboxMediaMount').textContent = '';
+}
+
 // ==================== UI RENDERERS (XSS-SAFE DOM) ====================
 function renderTransferItem(tx) {
+  updateLaneConduitHud(rtc.fileChannels?.filter((c) => c && c.readyState === 'open').length || 0);
   const list = $('transferList');
   let row = document.getElementById(`tx_${tx.id}`);
   if (!row) {
@@ -700,6 +749,21 @@ function renderTransferItem(tx) {
     actions.appendChild(shaBadge);
   }
 
+  const mediaUrl = tx.downloadUrl || tx.previewUrl;
+  const isPreviewableMedia =
+    Boolean(mediaUrl) &&
+    tx.size < 40 * 1024 * 1024 &&
+    (tx.mime.startsWith('image/') || tx.mime.startsWith('video/'));
+
+  if (isPreviewableMedia && tx.status === 'done') {
+    const viewBtn = document.createElement('button');
+    viewBtn.type = 'button';
+    viewBtn.className = 'btn btn-outline btn-sm';
+    viewBtn.textContent = tx.mime.startsWith('image/') ? 'Xem ảnh' : 'Xem video';
+    viewBtn.addEventListener('click', () => openMediaLightbox(tx, mediaUrl));
+    actions.appendChild(viewBtn);
+  }
+
   if (tx.status === 'done' && tx.downloadUrl) {
     const dlLink = document.createElement('a');
     dlLink.href = tx.downloadUrl;
@@ -713,19 +777,22 @@ function renderTransferItem(tx) {
   meta.append(infoSpan, actions);
   row.append(head, track, meta);
 
-  // Xem trước trực tiếp ảnh/video nhẹ vừa nhận xong
-  if (
-    tx.status === 'done' &&
-    tx.downloadUrl &&
-    tx.size < 40 * 1024 * 1024 &&
-    (tx.mime.startsWith('image/') || tx.mime.startsWith('video/'))
-  ) {
+  // Xem trước trực tiếp ảnh/video nhẹ (hoạt động cho cả bên nhận và bên gửi)
+  if (tx.status === 'done' && isPreviewableMedia) {
+    const box = document.createElement('div');
+    box.className = 'media-preview-box';
     const media = document.createElement(tx.mime.startsWith('image/') ? 'img' : 'video');
-    media.src = tx.downloadUrl;
+    media.src = mediaUrl;
     media.className = 'media-preview';
-    if (tx.mime.startsWith('video/')) media.controls = true;
-    else media.alt = tx.name;
-    row.appendChild(media);
+    if (tx.mime.startsWith('video/')) {
+      media.controls = true;
+    } else {
+      media.alt = tx.name;
+      media.title = 'Bấm để phóng to toàn màn hình';
+      media.addEventListener('click', () => openMediaLightbox(tx, mediaUrl));
+    }
+    box.appendChild(media);
+    row.appendChild(box);
   }
 }
 
@@ -853,6 +920,15 @@ function bindEvents() {
 
   $('scanQrBtn').addEventListener('click', () => openQrScanner(handleScannedPairingText));
   $('closeQrModalBtn').addEventListener('click', closeQrScanner);
+  $('closeLightboxBtn').addEventListener('click', closeMediaLightbox);
+  $('mediaLightboxModal').addEventListener('click', (e) => {
+    if (e.target === $('mediaLightboxModal')) closeMediaLightbox();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('mediaLightboxModal').classList.contains('hidden')) {
+      closeMediaLightbox();
+    }
+  });
 
   $('manualCreateOfferBtn').addEventListener('click', handleManualCreateOffer);
   $('manualAcceptOfferBtn').addEventListener('click', handleManualAcceptOffer);
