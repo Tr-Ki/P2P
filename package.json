@@ -5,6 +5,7 @@
   "type": "module",
   "main": "server/index.js",
   "scripts": {
+    "build": "node scripts/build-static.js",
     "start": "node server/index.js",
     "test": "node --test tests/*.test.js"
   },

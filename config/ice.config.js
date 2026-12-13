@@ -5,6 +5,13 @@
  * khi cần vượt Symmetric NAT / Firewall doanh nghiệp mà KHÔNG sửa code logic.
  */
 
+export const SIGNALING_CONFIG = {
+  // Để trống ('') để dùng WebSocket cùng domain (/ws) khi chạy local, Render, Fly.io hoặc VPS.
+  // Khi deploy frontend lên Vercel (không hỗ trợ WebSocket server), điền URL Signaling riêng, ví dụ:
+  // 'wss://peerdrop-signal.onrender.com/ws'
+  WS_URL: '',
+};
+
 export const ICE_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },

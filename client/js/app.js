@@ -1,3 +1,4 @@
+import { SIGNALING_CONFIG } from '/config/ice.config.js';
 import { PeerChatManager } from './chat.js';
 import { decodeManualBundle, encodeManualBundle, waitForIceGatheringComplete } from './manual.js';
 import {
@@ -283,12 +284,33 @@ function renderNearbyPeers(peers) {
 }
 
 // ==================== SIGNALING WEBSOCKET ====================
+let wsConnectAttempts = 0;
+
+function resolveSignalingWsUrl() {
+  const params = new URLSearchParams(location.search);
+  const override = params.get('ws')?.trim();
+  if (override && (override.startsWith('ws://') || override.startsWith('wss://'))) {
+    return override;
+  }
+  if (SIGNALING_CONFIG?.WS_URL) {
+    return SIGNALING_CONFIG.WS_URL;
+  }
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${location.host}/ws`;
+}
+
 function connectSignaling() {
   clearTimeout(wsReconnectTimer);
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const wsUrl = resolveSignalingWsUrl();
+  const isVercelStaticOnly =
+    location.hostname.endsWith('.vercel.app') &&
+    !SIGNALING_CONFIG?.WS_URL &&
+    !new URLSearchParams(location.search).get('ws');
+
+  ws = new WebSocket(wsUrl);
 
   ws.onopen = () => {
+    wsConnectAttempts = 0;
     setSignalStatus('ok', 'Signaling sẵn sàng');
     sendPresenceUpdate();
 
@@ -310,6 +332,11 @@ function connectSignaling() {
   };
 
   ws.onclose = () => {
+    wsConnectAttempts += 1;
+    if (isVercelStaticOnly && wsConnectAttempts >= 1) {
+      setSignalStatus('error', 'Vercel Static · Dùng Ghép đôi Thủ công');
+      return;
+    }
     setSignalStatus('error', 'Mất Signaling — đang thử lại...');
     wsReconnectTimer = setTimeout(connectSignaling, 2000);
   };
