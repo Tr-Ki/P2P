@@ -1,5 +1,10 @@
 # PeerDrop — Truyền File & Chat P2P Trực Tiếp Qua WebRTC
 
+[![Live on Vercel](https://img.shields.io/badge/Live_Demo-Vercel-000000?style=for-the-badge&logo=vercel)](https://peerdrop-p2p.vercel.app)
+
+- 🌐 **Trải nghiệm trực tuyến (Vercel)**: **https://peerdrop-p2p.vercel.app**
+  > **Lưu ý khi dùng trên Vercel**: Vercel chỉ host giao diện tĩnh (không hỗ trợ WebSocket server chạy liên tục). Trên link Vercel, bạn dùng chế độ **Không cần Server (Thủ công)** (copy-paste hoặc quét QR gói SDP) hoàn toàn bình thường; hoặc gắn URL Signaling WebSocket (Render/Fly.io) vào `SIGNALING_CONFIG.WS_URL` trong [config/ice.config.js](./config/ice.config.js) (hoặc thêm `?ws=wss://...` vào URL) để dùng phòng 6 ký tự và Radar Wi-Fi.
+
 **PeerDrop** là ứng dụng web P2P tối giản cho phép truyền nhiều file dung lượng lớn (≥ 1GB), chat realtime và gửi nhanh text/link/clipboard trực tiếp giữa 2 thiết bị (Máy tính ↔ Điện thoại hoặc Máy tính ↔ Máy tính) thông qua **WebRTC (`RTCPeerConnection` + `RTCDataChannel`)**.
 
 - **Truyền file hiệu năng cao (4-Lane Parallel WebRTC)**:
