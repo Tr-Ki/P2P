@@ -52,6 +52,7 @@ export class PeerDropWebRTC {
     this.onChatChannelOpen = onChatChannelOpen;
     this.onChatMessage = onChatMessage;
     this.onIceDiagnostics = onIceDiagnostics || (() => {});
+    this.forceRelay = false;
 
     /** @type {RTCPeerConnection | null} */
     this.pc = null;
@@ -95,7 +96,9 @@ export class PeerDropWebRTC {
     this.onStateChange('connecting', 'Đang bắt tay WebRTC P2P...');
 
     // Bước 1: Hợp nhất cấu hình STUN/TURN mặc định + TURN runtime (nếu người dùng đã cấu hình)
-    const { iceConfig, hasTurn } = await resolveDynamicIceConfig(ICE_CONFIG);
+    const { iceConfig, hasTurn } = await resolveDynamicIceConfig(ICE_CONFIG, {
+      forceRelay: this.forceRelay,
+    });
     if (myToken !== this.sessionToken) return;
     this.hasTurnConfigured = hasTurn;
 

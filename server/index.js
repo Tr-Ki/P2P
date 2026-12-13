@@ -22,9 +22,10 @@ const NODE_MODULES_DIR = path.join(ROOT_DIR, 'node_modules');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 
-// Rate limiting: mỗi socket tối đa 100 signaling messages / 10 giây; mỗi IP tối đa 20 lần tạo phòng / phút
+// Rate limiting: signaling thuần tối đa 100 msg / 10s; gói E2E relay trong phòng tối đa 1200 msg / 10s
 const SOCKET_WINDOW_MS = 10_000;
 const SOCKET_MAX_MESSAGES = 100;
+const SOCKET_MAX_RELAY_MESSAGES = 1200;
 const IP_CREATE_WINDOW_MS = 60_000;
 const IP_MAX_CREATES = 20;
 
@@ -148,6 +149,7 @@ export function createPeerDropServer() {
 
     let msgWindowStart = Date.now();
     let msgCount = 0;
+    let relayCount = 0;
 
     socket.on('message', (rawData, isBinary) => {
       // Server signaling CHỈ nhận text JSON (SDP/ICE), tuyệt đối từ chối binary (file)
@@ -160,11 +162,7 @@ export function createPeerDropServer() {
       if (now - msgWindowStart >= SOCKET_WINDOW_MS) {
         msgWindowStart = now;
         msgCount = 0;
-      }
-      msgCount += 1;
-      if (msgCount > SOCKET_MAX_MESSAGES) {
-        sendJson(socket, { type: 'error', message: 'Gửi tín hiệu quá nhanh. Vui lòng chậm lại.' });
-        return;
+        relayCount = 0;
       }
 
       const validated = validateSignalingPayload(rawData.toString('utf8'));
@@ -174,6 +172,20 @@ export function createPeerDropServer() {
       }
 
       const msg = validated.message;
+      const isRelayPacket = msg.type === 'signal' && msg.signalType === 'relay';
+      if (isRelayPacket) {
+        relayCount += 1;
+        if (relayCount > SOCKET_MAX_RELAY_MESSAGES) {
+          sendJson(socket, { type: 'error', message: 'Gửi dữ liệu relay quá nhanh. Vui lòng chậm lại.' });
+          return;
+        }
+      } else {
+        msgCount += 1;
+        if (msgCount > SOCKET_MAX_MESSAGES) {
+          sendJson(socket, { type: 'error', message: 'Gửi tín hiệu quá nhanh. Vui lòng chậm lại.' });
+          return;
+        }
+      }
 
       if (msg.type === 'ping') {
         sendJson(socket, { type: 'pong', ts: now });

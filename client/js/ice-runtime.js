@@ -45,12 +45,7 @@ export async function resolveDynamicIceConfig(baseConfig, options = {}) {
   const storage = options.storage ?? globalThis.localStorage;
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const saved = options.savedConfig ?? loadSavedTurnConfig(storage);
-
-  const mergedServers = [...(baseConfig?.iceServers || [])];
-  let hasTurn = mergedServers.some((s) => {
-    const list = Array.isArray(s.urls) ? s.urls : [s.urls];
-    return list.some((u) => /^turns?:/i.test(String(u || '')));
-  });
+  const customServers = [];
 
   if (saved?.mode === 'metered' && saved.domain && saved.apiKey && typeof fetchFn === 'function') {
     const domain = String(saved.domain)
@@ -69,12 +64,11 @@ export async function resolveDynamicIceConfig(baseConfig, options = {}) {
         if (res.ok) {
           const dynamicServers = await res.json();
           if (Array.isArray(dynamicServers) && dynamicServers.length) {
-            mergedServers.push(...dynamicServers);
-            hasTurn = true;
+            customServers.push(...dynamicServers);
           }
         }
       } catch {
-        // Bỏ qua nếu fetch TURN lỗi hoặc quá thời gian, vẫn giữ STUN mặc định
+        // Bỏ qua nếu fetch TURN lỗi hoặc quá thời gian, vẫn giữ STUN/TURN mặc định
       } finally {
         clearTimeout(timer);
       }
@@ -82,16 +76,28 @@ export async function resolveDynamicIceConfig(baseConfig, options = {}) {
   } else if (saved?.mode === 'manual') {
     const manualServers = buildTurnIceServersFromConfig(saved);
     if (manualServers.length) {
-      mergedServers.push(...manualServers);
-      hasTurn = true;
+      customServers.push(...manualServers);
     }
   }
 
+  // Đặt TURN riêng (nếu có) lên trước cụm STUN/TURN mặc định
+  const mergedServers = [...customServers, ...(baseConfig?.iceServers || [])];
+  const hasTurn = mergedServers.some((s) => {
+    const list = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return list.some((u) => /^turns?:/i.test(String(u || '')));
+  });
+
+  const iceConfig = {
+    ...baseConfig,
+    iceServers: mergedServers,
+  };
+  const search = options.search ?? globalThis.location?.search ?? '';
+  if (options.forceRelay || new URLSearchParams(search).get('forceRelay') === '1') {
+    iceConfig.iceTransportPolicy = 'relay';
+  }
+
   return {
-    iceConfig: {
-      ...baseConfig,
-      iceServers: mergedServers,
-    },
+    iceConfig,
     hasTurn,
   };
 }

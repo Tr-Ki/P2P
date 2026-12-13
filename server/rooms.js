@@ -9,7 +9,7 @@ export const MAX_NAME_LENGTH = 40;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_REGEX = /^[A-Z0-9]{6}$/;
 const PEER_ID_REGEX = /^pd_[a-f0-9]{12}$/;
-const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'restart_request']);
+const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice', 'restart_request', 'relay']);
 const ALLOWED_MESSAGE_TYPES = new Set([
   'create_room',
   'join_room',
@@ -139,6 +139,10 @@ export function validateSignalingPayload(rawText) {
     } else if (msg.signalType === 'restart_request') {
       if (msg.payload.reason && typeof msg.payload.reason !== 'string') {
         return { ok: false, error: 'Yêu cầu ICE restart không hợp lệ.' };
+      }
+    } else if (msg.signalType === 'relay') {
+      if (typeof msg.payload.kind !== 'string') {
+        return { ok: false, error: 'Gói E2E relay không hợp lệ.' };
       }
     }
     return {

@@ -1,8 +1,9 @@
 /**
  * PeerDrop — ICE (STUN / TURN) & High-Throughput P2P Transfer Configuration
  *
- * File cấu hình tách riêng để dễ dàng bổ sung TURN server (ví dụ: coturn / Metered TURN)
- * khi cần vượt Symmetric NAT (mạng 4G/5G ↔ Wi-Fi) hoặc Firewall doanh nghiệp mà KHÔNG sửa code logic.
+ * Bao gồm sẵn cụm Multi-STUN (Google + Cloudflare) và TURN Relay mặc định cổng 80/443/3478
+ * để kết nối tự động giữa 4G/5G ↔ Wi-Fi hoặc 4G ↔ 4G mà người dùng không cần cài đặt thêm.
+ * Người dùng nâng cao vẫn có thể tự thêm Coturn / Metered riêng ở đây hoặc qua nút "TURN 4G" trên web.
  */
 
 export const SIGNALING_CONFIG = {
@@ -17,19 +18,19 @@ export const ICE_CONFIG = {
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    // Để thêm TURN server cố định (coturn / Metered), bỏ comment và điền thông tin máy chủ của bạn:
-    // {
-    //   urls: [
-    //     'turn:turn.yourdomain.com:3478?transport=udp',
-    //     'turn:turn.yourdomain.com:3478?transport=tcp',
-    //     'turns:turn.yourdomain.com:5349?transport=tcp',
-    //   ],
-    //   username: 'peerdrop',
-    //   credential: 'your-strong-turn-secret',
-    // },
+    { urls: 'stun:turn.evan-brass.net:3478' },
+    {
+      urls: [
+        'turn:turn.evan-brass.net:3478?transport=udp',
+        'turn:turn.evan-brass.net:3478?transport=tcp',
+        'turns:turn.evan-brass.net:443?transport=tcp',
+      ],
+      username: 'user',
+      credential: 'password',
+    },
   ],
   // Pre-gather ICE candidates sớm để giảm độ trễ bắt tay khi peer vào phòng
-  iceCandidatePoolSize: 6,
+  iceCandidatePoolSize: 8,
 };
 
 export const TRANSFER_CONFIG = {

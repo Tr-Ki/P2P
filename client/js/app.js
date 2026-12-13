@@ -2,6 +2,7 @@ import { SIGNALING_CONFIG } from '/config/ice.config.js';
 import { PeerChatManager } from './chat.js';
 import { loadSavedTurnConfig, saveCustomTurnConfig } from './ice-runtime.js';
 import { decodeManualBundle, encodeManualBundle, waitForIceGatheringComplete } from './manual.js';
+import { RelayFallbackBridge } from './relay-bridge.js';
 import { ServerlessSignalClient } from './serverless-signal.js';
 import {
   extractFilesFromDataTransfer,
@@ -125,6 +126,9 @@ let manualModeActive = false;
 let qrScanner = null;
 let pendingSharedText = '';
 let urlLinksHandled = false;
+const initialParams = new URLSearchParams(location.search);
+const initialForceRelay = initialParams.get('forceRelay') === '1';
+const initialForceBridge = initialParams.get('forceBridge') === '1';
 
 function detectDeviceType() {
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
@@ -188,6 +192,7 @@ function showPairingScreen() {
     '<div style="margin:auto;font-size:12px;color:var(--text-muted);">Chưa có tin nhắn nào.</div>';
   clearInterval(roomCountdownTimer);
   activeRoomCode = '';
+  relayBridge.deactivate();
   chatManager.reset();
   sendPresenceUpdate();
 }
@@ -223,16 +228,34 @@ chatManager.setFallbackSender((raw) => {
   return true;
 });
 
-const rtc = new PeerDropWebRTC({
-  onSignal: (signalType, payload) => {
-    if (manualModeActive) return;
-    if (signalingMode === 'serverless' && serverlessClient) {
-      serverlessClient.sendSignal(signalType, payload).catch(() => {});
-    } else if (ws && ws.readyState === 1) {
-      ws.send(JSON.stringify({ type: 'signal', signalType, payload }));
-    }
+function sendSignalingPacket(signalType, payload) {
+  if (manualModeActive) return;
+  if (signalingMode === 'serverless' && serverlessClient) {
+    serverlessClient.sendSignal(signalType, payload).catch(() => {});
+  } else if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ type: 'signal', signalType, payload }));
+  }
+}
+
+const relayBridge = new RelayFallbackBridge({
+  sendRelaySignal: (payload) => sendSignalingPacket('relay', payload),
+  onFileMessage: (data, lane) => transferManager.handleMessage(data, lane),
+  onChatMessage: (raw) => chatManager.handleMessage(raw),
+  onActivate: (fileCh, chatCh) => {
+    transferManager.setChannels([fileCh]);
+    chatManager.setChannel(chatCh);
+    $('natWarningBanner')?.classList.add('hidden');
+    setP2pStatus('connected', 'Đã kết nối qua E2E Relay (Tự động vượt 4G)');
+    $('transportStatsPill').textContent = 'E2E Relay · AES-256-GCM · WSS';
+    updateLaneConduitHud(1);
+    showToast('Đã tự động kích hoạt đường truyền dự phòng mã hóa đầu cuối cho mạng 4G/Firewall!');
   },
+});
+
+const rtc = new PeerDropWebRTC({
+  onSignal: sendSignalingPacket,
   onStateChange: (state, label) => {
+    if (relayBridge.active && state !== 'connected') return;
     setP2pStatus(state, label);
     if (state === 'reconnecting') {
       showToast(label);
@@ -241,21 +264,27 @@ const rtc = new PeerDropWebRTC({
   onIceDiagnostics: ({ host, srflx, relay, hasTurn, iceState, openLanes, chatReady, timedOut }) => {
     const banner = $('natWarningBanner');
     if (!banner) return;
-    if (openLanes > 0 && chatReady) {
+    if ((openLanes > 0 && chatReady) || relayBridge.active) {
       banner.classList.add('hidden');
       return;
     }
-    if (timedOut || iceState === 'failed' || iceState === 'disconnected') {
+    if (timedOut || iceState === 'failed') {
+      // Tự động kích hoạt đường truyền dự phòng E2E AES-256 nếu P2P bị nhà mạng 4G/Firewall chặn hoàn toàn
+      if (!manualModeActive && (signalingMode === 'serverless' || (ws && ws.readyState === 1))) {
+        relayBridge.activate(true);
+        return;
+      }
       banner.classList.remove('hidden');
       $('natWarningTitle').textContent = hasTurn
         ? 'Đang gặp trễ / lỗi kết nối P2P giữa 2 mạng'
         : 'Chưa nối được P2P trực tiếp giữa 4G ↔ Wi-Fi (Symmetric NAT)';
       $('natWarningDetail').textContent = hasTurn
         ? `Ứng viên ICE: LAN=${host}, STUN=${srflx}, TURN=${relay} (state=${iceState}). Bấm "Thử nối lại ICE" hoặc kiểm tra thông số TURN.`
-        : `Ứng viên ICE: LAN=${host}, STUN=${srflx}, TURN=0. Nhà mạng 4G thường chặn STUN trực tiếp — hãy bấm "Thêm TURN 4G" (Metered miễn phí) hoặc phát Wi-Fi Hotspot từ điện thoại cho Laptop.`;
+        : `Ứng viên ICE: LAN=${host}, STUN=${srflx}, TURN=0. Bấm "Thêm TURN 4G" hoặc phát Wi-Fi Hotspot.`;
     }
   },
   onStatsUpdate: ({ candidateType, protocol, rttMs, mbps, openLanes }) => {
+    if (relayBridge.active) return;
     const labelMap = {
       host: 'LAN trực tiếp (host)',
       srflx: 'NAT Traversal (srflx)',
@@ -275,7 +304,14 @@ const rtc = new PeerDropWebRTC({
     $('sasCodeValue').textContent = code;
   },
   onFileChannelsOpen: (channels, firstTime) => {
+    if (relayBridge.active && transferManager.isSending) {
+      return;
+    }
+    if (relayBridge.active) {
+      relayBridge.deactivate();
+    }
     transferManager.setChannels(channels);
+    $('natWarningBanner')?.classList.add('hidden');
     setP2pStatus('connected', 'Đã kết nối P2P trực tiếp');
     updateLaneConduitHud(channels.filter((c) => c && c.readyState === 'open').length);
     if (!chatManager.isReady() && transferManager.isReady()) {
@@ -288,6 +324,7 @@ const rtc = new PeerDropWebRTC({
   },
   onFileMessage: (data) => transferManager.handleMessage(data),
   onChatChannelOpen: (ch) => {
+    if (relayBridge.active && transferManager.isSending) return;
     chatManager.setChannel(ch);
     // Nếu vừa mở app từ Web Share Target trên điện thoại, tự điền sẵn vào Quick Text
     if (pendingSharedText) {
@@ -437,6 +474,11 @@ async function handleSignalingMessage(msg) {
     manualModeActive = false;
     clearInterval(roomCountdownTimer);
     showConnectedWorkspace(msg.peerName);
+    if (initialForceBridge) {
+      relayBridge.activate(true);
+      return;
+    }
+    rtc.forceRelay = initialForceRelay;
     await rtc.start(true);
     return;
   }
@@ -445,11 +487,20 @@ async function handleSignalingMessage(msg) {
     manualModeActive = false;
     activeRoomCode = msg.code;
     showConnectedWorkspace(msg.peerName);
+    if (initialForceBridge) {
+      relayBridge.activate(true);
+      return;
+    }
+    rtc.forceRelay = initialForceRelay;
     await rtc.start(false);
     return;
   }
 
   if (msg.type === 'signal') {
+    if (msg.signalType === 'relay') {
+      relayBridge.handleSignalPayload(msg.payload);
+      return;
+    }
     await rtc.handleSignal(msg.signalType, msg.payload);
     return;
   }
@@ -1036,6 +1087,7 @@ function bindEvents() {
     } else if (ws && ws.readyState === 1) {
       ws.send(JSON.stringify({ type: 'leave_room' }));
     }
+    relayBridge.deactivate();
     rtc.close(true);
     transferManager.reset();
     chatManager.reset();
