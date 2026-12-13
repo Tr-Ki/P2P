@@ -175,7 +175,7 @@ export class FileTransferManager {
   }
 
   isReady() {
-    return Boolean(this.channels[0] && this.channels[0].readyState === 'open');
+    return this._getOpenFileLanes().length > 0;
   }
 
   _getOpenFileLanes() {
@@ -184,8 +184,9 @@ export class FileTransferManager {
   }
 
   _sendControl(obj) {
-    if (this.isReady()) {
-      this.channels[0].send(JSON.stringify(obj));
+    const open = this._getOpenFileLanes();
+    if (open.length > 0) {
+      open[0].send(JSON.stringify(obj));
     }
   }
 
@@ -220,7 +221,9 @@ export class FileTransferManager {
    */
   enqueueFiles(inputList) {
     if (!this.isReady()) {
-      this.onToast('Kênh P2P chưa sẵn sàng để gửi file.');
+      this.onToast(
+        'Kênh P2P chưa mở xong (hoặc mạng 4G ↔ Wi-Fi cần TURN Relay). Hãy đợi chấm xanh hoặc bấm "Nối lại P2P".'
+      );
       return;
     }
     const rawItems = Array.from(inputList || []);

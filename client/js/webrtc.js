@@ -1,4 +1,5 @@
 import { ICE_CONFIG, TRANSFER_CONFIG } from '/config/ice.config.js';
+import { resolveDynamicIceConfig } from './ice-runtime.js';
 
 /**
  * Trích xuất DTLS fingerprint từ SDP (dùng để tạo mã xác nhận SAS 4 chữ số chống MITM)
@@ -25,10 +26,10 @@ export async function computeSas4Digits(fpA, fpB) {
 
 /**
  * Quản lý vòng đời kết nối WebRTC P2P hiệu năng cao:
- *   Bước 1: Tạo RTCPeerConnection với cấu hình STUN/TURN từ /config/ice.config.js
- *   Bước 2: Host mở 4 RTCDataChannel song song cho File (peerdrop-files-0..3) + 1 kênh Chat riêng
- *   Bước 3: Signaling server chỉ chuyển SDP Offer/Answer & ICE candidates giữa 2 peer
- *   Bước 4: Kết nối DTLS trực tiếp, sinh mã SAS 4 số & đọc getStats() theo thời gian thực
+ *   Bước 1: Tạo RTCPeerConnection với Multi-STUN + Dynamic TURN (nếu cấu hình)
+ *   Bước 2: Host mở 4 RTCDataChannel song song cho File + 1 kênh Chat riêng
+ *   Bước 3: Signaling chỉ chuyển SDP Offer/Answer, ICE candidates & ICE restart request
+ *   Bước 4: DTLS trực tiếp, SAS 4 chữ số, chẩn đoán Symmetric NAT 4G ↔ Wi-Fi & getStats()
  */
 export class PeerDropWebRTC {
   constructor({
@@ -40,6 +41,7 @@ export class PeerDropWebRTC {
     onFileMessage,
     onChatChannelOpen,
     onChatMessage,
+    onIceDiagnostics,
   }) {
     this.onSignal = onSignal;
     this.onStateChange = onStateChange;
@@ -49,6 +51,7 @@ export class PeerDropWebRTC {
     this.onFileMessage = onFileMessage;
     this.onChatChannelOpen = onChatChannelOpen;
     this.onChatMessage = onChatMessage;
+    this.onIceDiagnostics = onIceDiagnostics || (() => {});
 
     /** @type {RTCPeerConnection | null} */
     this.pc = null;
@@ -58,14 +61,21 @@ export class PeerDropWebRTC {
     this.chatChannel = null;
 
     this.isInitiator = false;
+    this.isStarting = false;
+    this.pendingSignals = [];
     this.pendingIce = [];
     this.statsTimer = null;
     this.reconnectTimer = null;
+    this.iceWatchdogTimer = null;
     this.localFingerprint = '';
     this.remoteFingerprint = '';
     this.sasComputed = false;
     this.fileReadyNotified = false;
+    this.chatReadyNotified = false;
     this.lastStatsSnapshot = null;
+    this.candidateCounts = { host: 0, srflx: 0, relay: 0 };
+    this.hasTurnConfigured = false;
+    this.sessionToken = 0;
   }
 
   /**
@@ -74,73 +84,102 @@ export class PeerDropWebRTC {
    */
   async start(isInitiator) {
     this.close(false);
+    const myToken = ++this.sessionToken;
     this.isInitiator = isInitiator;
+    this.isStarting = true;
     this.sasComputed = false;
     this.fileReadyNotified = false;
+    this.chatReadyNotified = false;
     this.lastStatsSnapshot = null;
+    this.candidateCounts = { host: 0, srflx: 0, relay: 0 };
     this.onStateChange('connecting', 'Đang bắt tay WebRTC P2P...');
 
-    // Bước 1: Tạo RTCPeerConnection (mã hóa DTLS được bật mặc định theo chuẩn WebRTC)
-    this.pc = new RTCPeerConnection(ICE_CONFIG);
+    // Bước 1: Hợp nhất cấu hình STUN/TURN mặc định + TURN runtime (nếu người dùng đã cấu hình)
+    const { iceConfig, hasTurn } = await resolveDynamicIceConfig(ICE_CONFIG);
+    if (myToken !== this.sessionToken) return;
+    this.hasTurnConfigured = hasTurn;
 
-    // Bước 2: Lắng nghe ICE candidate cục bộ và gửi qua Signaling để peer kia tìm đường nối
-    this.pc.onicecandidate = (ev) => {
+    const pc = new RTCPeerConnection(iceConfig);
+    this.pc = pc;
+
+    // Watchdog 9 giây: nếu DataChannel chưa mở qua 4G/Wi-Fi, báo chẩn đoán NAT rõ ràng
+    this.iceWatchdogTimer = setTimeout(() => {
+      if (myToken !== this.sessionToken || !this.pc) return;
+      this._emitDiagnostics(true);
+    }, 9000);
+
+    // Bước 2: Lắng nghe ICE candidate cục bộ và gửi qua Signaling
+    pc.onicecandidate = (ev) => {
+      if (myToken !== this.sessionToken) return;
       if (ev.candidate) {
+        const candType = ev.candidate.type || '';
+        if (candType === 'host' || candType === 'srflx' || candType === 'relay') {
+          this.candidateCounts[candType] += 1;
+          this._emitDiagnostics(false);
+        }
         this.onSignal('ice', ev.candidate.toJSON ? ev.candidate.toJSON() : ev.candidate);
       }
     };
 
-    // Theo dõi trạng thái kết nối để tự động thử ICE Restart khi rớt mạng tạm thời
-    this.pc.oniceconnectionstatechange = () => {
-      if (!this.pc) return;
+    pc.oniceconnectionstatechange = () => {
+      if (myToken !== this.sessionToken || !this.pc) return;
       const state = this.pc.iceConnectionState;
+      this._emitDiagnostics(false);
       if (state === 'disconnected') {
         this.onStateChange('reconnecting', 'Đường truyền tạm gián đoạn — đang thử kết nối lại...');
         this._scheduleIceRestart();
       } else if (state === 'failed') {
         this.onStateChange('reconnecting', 'ICE thất bại — đang thử khởi tạo lại đường truyền...');
-        this._attemptIceRestart();
+        this.requestIceRestart();
       } else if (state === 'connected' || state === 'completed') {
         clearTimeout(this.reconnectTimer);
+        clearTimeout(this.iceWatchdogTimer);
         this.onStateChange('connected', 'Đã kết nối P2P trực tiếp');
         this._pollStatsOnce();
       }
     };
 
-    this.pc.onconnectionstatechange = () => {
-      if (!this.pc) return;
+    pc.onconnectionstatechange = () => {
+      if (myToken !== this.sessionToken || !this.pc) return;
       const state = this.pc.connectionState;
+      this._emitDiagnostics(false);
       if (state === 'connected') {
         clearTimeout(this.reconnectTimer);
+        clearTimeout(this.iceWatchdogTimer);
         this.onStateChange('connected', 'Đã kết nối P2P trực tiếp');
         this._startStatsPolling();
       } else if (state === 'failed') {
-        this.onStateChange('disconnected', 'Mất kết nối P2P');
+        this.onStateChange('disconnected', 'Mất kết nối P2P (cần ICE Restart / TURN Relay)');
+        this._emitDiagnostics(true);
       }
     };
 
     // Bước 3: Host tạo 4 DataChannel song song cho File + 1 DataChannel riêng cho Chat → tạo Offer
     if (isInitiator) {
       for (let lane = 0; lane < TRANSFER_CONFIG.DATA_LANES; lane++) {
-        const ch = this.pc.createDataChannel(`${TRANSFER_CONFIG.FILES_CHANNEL_PREFIX}${lane}`, {
+        const ch = pc.createDataChannel(`${TRANSFER_CONFIG.FILES_CHANNEL_PREFIX}${lane}`, {
           ordered: true,
         });
         this.fileChannels[lane] = ch;
         this._bindFileChannel(ch, lane);
       }
 
-      this.chatChannel = this.pc.createDataChannel(TRANSFER_CONFIG.CHAT_CHANNEL_LABEL, {
+      this.chatChannel = pc.createDataChannel(TRANSFER_CONFIG.CHAT_CHANNEL_LABEL, {
         ordered: true,
       });
       this._bindChatChannel(this.chatChannel);
 
-      const offer = await this.pc.createOffer();
-      await this.pc.setLocalDescription(offer);
+      const offer = await pc.createOffer();
+      if (myToken !== this.sessionToken) return;
+      await pc.setLocalDescription(offer);
+      if (myToken !== this.sessionToken) return;
       this.localFingerprint = extractSdpFingerprint(offer.sdp);
+      this.isStarting = false;
       this.onSignal('offer', { type: offer.type, sdp: offer.sdp });
     } else {
       // Guest nhận các DataChannel do Host mở thông qua sự kiện ondatachannel
-      this.pc.ondatachannel = (ev) => {
+      pc.ondatachannel = (ev) => {
+        if (myToken !== this.sessionToken) return;
         const ch = ev.channel;
         if (ch.label.startsWith(TRANSFER_CONFIG.FILES_CHANNEL_PREFIX)) {
           const lane = Number(ch.label.slice(TRANSFER_CONFIG.FILES_CHANNEL_PREFIX.length));
@@ -153,14 +192,32 @@ export class PeerDropWebRTC {
           this._bindChatChannel(ch);
         }
       };
+      this.isStarting = false;
+    }
+
+    // Xả toàn bộ gói signal (offer/answer/ice) đến sớm trong lúc chờ TURN/start()
+    while (this.pendingSignals.length > 0 && myToken === this.sessionToken) {
+      const queued = this.pendingSignals.shift();
+      await this.handleSignal(queued.signalType, queued.payload);
     }
   }
 
   /**
-   * Xử lý thông điệp SDP Offer / Answer hoặc ICE candidate nhận từ peer kia.
+   * Xử lý thông điệp SDP Offer / Answer / ICE / Restart Request từ peer kia.
    */
   async handleSignal(signalType, payload) {
+    if (this.isStarting || (!this.pc && this.sessionToken > 0 && signalType !== 'restart_request')) {
+      this.pendingSignals.push({ signalType, payload });
+      return;
+    }
     if (!this.pc) return;
+
+    if (signalType === 'restart_request') {
+      if (this.isInitiator) {
+        await this._attemptIceRestart();
+      }
+      return;
+    }
 
     if (signalType === 'offer') {
       await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
@@ -180,7 +237,9 @@ export class PeerDropWebRTC {
     } else if (signalType === 'ice') {
       if (this.pc.remoteDescription && this.pc.remoteDescription.type) {
         try {
-          await this.pc.addIceCandidate(new RTCIceCandidate(payload));
+          if (payload && payload.candidate !== undefined) {
+            await this.pc.addIceCandidate(new RTCIceCandidate(payload));
+          }
         } catch {
           // Ignore stale ICE candidate
         }
@@ -195,7 +254,9 @@ export class PeerDropWebRTC {
     while (this.pendingIce.length > 0) {
       const cand = this.pendingIce.shift();
       try {
-        await this.pc.addIceCandidate(new RTCIceCandidate(cand));
+        if (cand && cand.candidate !== undefined) {
+          await this.pc.addIceCandidate(new RTCIceCandidate(cand));
+        }
       } catch {
         // Ignore stale candidate
       }
@@ -209,41 +270,105 @@ export class PeerDropWebRTC {
     this.onVerificationCode(code);
   }
 
+  _hasAnyOpenFileLane() {
+    return this.fileChannels.some((c) => c && c.readyState === 'open');
+  }
+
   _bindFileChannel(ch, lane) {
     ch.binaryType = 'arraybuffer';
     ch.bufferedAmountLowThreshold = TRANSFER_CONFIG.BUFFERED_LOW_THRESHOLD;
-    ch.onopen = () => {
+
+    const handleOpen = () => {
+      clearTimeout(this.iceWatchdogTimer);
       this._maybeEmitSas();
-      if (!this.fileReadyNotified && this.fileChannels[0]?.readyState === 'open') {
+      this._emitDiagnostics(false);
+      // Mở bất kỳ lane nào (không khóa cứng lane 0) đều kích hoạt sẵn sàng + cập nhật đủ 4 lane
+      if (this._hasAnyOpenFileLane()) {
+        const firstTime = !this.fileReadyNotified;
         this.fileReadyNotified = true;
-        this.onFileChannelsOpen(this.fileChannels);
+        this.onFileChannelsOpen(this.fileChannels, firstTime);
       }
     };
-    ch.onmessage = (ev) => this.onFileMessage(ev.data, lane);
+
+    ch.onopen = handleOpen;
+    ch.onmessage = (ev) => {
+      // Cho phép fallback nếu tin nhắn chat đi qua file channel trong tình huống đặc biệt
+      if (
+        typeof ev.data === 'string' &&
+        (ev.data.includes('"kind":"chat_msg"') || ev.data.includes('"kind":"quick_text"'))
+      ) {
+        this.onChatMessage(ev.data);
+        return;
+      }
+      this.onFileMessage(ev.data, lane);
+    };
     ch.onclose = () => {
-      if (lane === 0) {
+      this._emitDiagnostics(false);
+      if (!this._hasAnyOpenFileLane()) {
         this.onStateChange('disconnected', 'Kênh truyền file đã đóng');
       }
     };
+
+    // Spec WebRTC: ev.channel tại thời điểm ondatachannel có thể đã sẵn sàng 'open'
+    if (ch.readyState === 'open') {
+      handleOpen();
+    }
   }
 
   _bindChatChannel(ch) {
-    ch.onopen = () => {
+    const handleOpen = () => {
+      clearTimeout(this.iceWatchdogTimer);
       this._maybeEmitSas();
-      this.onChatChannelOpen(ch);
+      this._emitDiagnostics(false);
+      if (!this.chatReadyNotified || ch.readyState === 'open') {
+        this.chatReadyNotified = true;
+        this.onChatChannelOpen(ch);
+      }
     };
+
+    ch.onopen = handleOpen;
     ch.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         this.onChatMessage(ev.data);
       }
     };
+    ch.onclose = () => {
+      this._emitDiagnostics(false);
+    };
+
+    if (ch.readyState === 'open') {
+      handleOpen();
+    }
+  }
+
+  _emitDiagnostics(timedOut) {
+    const openLanes = this.fileChannels.filter((c) => c && c.readyState === 'open').length;
+    const chatReady = Boolean(this.chatChannel && this.chatChannel.readyState === 'open');
+    this.onIceDiagnostics({
+      ...this.candidateCounts,
+      hasTurn: this.hasTurnConfigured,
+      iceState: this.pc?.iceConnectionState || 'new',
+      connState: this.pc?.connectionState || 'new',
+      openLanes,
+      chatReady,
+      timedOut: Boolean(timedOut) && openLanes === 0 && !chatReady,
+    });
   }
 
   _scheduleIceRestart() {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
-      this._attemptIceRestart();
-    }, 2500);
+      this.requestIceRestart();
+    }, 2200);
+  }
+
+  async requestIceRestart() {
+    if (!this.pc) return;
+    if (this.isInitiator) {
+      await this._attemptIceRestart();
+    } else {
+      this.onSignal('restart_request', { reason: 'ice_retry' });
+    }
   }
 
   async _attemptIceRestart() {
@@ -328,13 +453,18 @@ export class PeerDropWebRTC {
   }
 
   close(notify = true) {
+    this.sessionToken += 1;
+    this.isStarting = false;
     clearInterval(this.statsTimer);
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.iceWatchdogTimer);
+    this.pendingSignals = [];
     this.pendingIce = [];
     this.localFingerprint = '';
     this.remoteFingerprint = '';
     this.sasComputed = false;
     this.fileReadyNotified = false;
+    this.chatReadyNotified = false;
     this.lastStatsSnapshot = null;
 
     for (let i = 0; i < this.fileChannels.length; i++) {

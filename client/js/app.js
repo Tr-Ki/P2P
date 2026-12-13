@@ -1,5 +1,6 @@
 import { SIGNALING_CONFIG } from '/config/ice.config.js';
 import { PeerChatManager } from './chat.js';
+import { loadSavedTurnConfig, saveCustomTurnConfig } from './ice-runtime.js';
 import { decodeManualBundle, encodeManualBundle, waitForIceGatheringComplete } from './manual.js';
 import { ServerlessSignalClient } from './serverless-signal.js';
 import {
@@ -173,6 +174,7 @@ function showConnectedWorkspace(peerName) {
 function showPairingScreen() {
   $('connectedScreen').classList.add('hidden');
   $('pairingScreen').classList.remove('hidden');
+  $('natWarningBanner').classList.add('hidden');
   $('createInitialBox').classList.remove('hidden');
   $('waitingBox').classList.add('hidden');
   $('sasCodeValue').textContent = '----';
@@ -186,6 +188,7 @@ function showPairingScreen() {
     '<div style="margin:auto;font-size:12px;color:var(--text-muted);">Chưa có tin nhắn nào.</div>';
   clearInterval(roomCountdownTimer);
   activeRoomCode = '';
+  chatManager.reset();
   sendPresenceUpdate();
 }
 
@@ -200,6 +203,24 @@ const chatManager = new PeerChatManager({
   onChatMessage: appendChatBubble,
   onQuickText: prependQuickTextItem,
   onToast: showToast,
+  onStatusChange: (isReady) => {
+    const badge = $('chatStatusBadge');
+    if (!badge) return;
+    badge.classList.toggle('ready', isReady);
+    badge.textContent = isReady ? 'Chat P2P Sẵn sàng ✓' : 'Đang mở kênh...';
+    if (isReady) {
+      document.querySelectorAll('#chatMessages .chat-bubble.pending').forEach((el) => {
+        el.classList.remove('pending');
+      });
+    }
+  },
+});
+
+chatManager.setFallbackSender((raw) => {
+  const lanes = transferManager._getOpenFileLanes();
+  if (!lanes.length) return false;
+  lanes[0].send(raw);
+  return true;
 });
 
 const rtc = new PeerDropWebRTC({
@@ -215,6 +236,23 @@ const rtc = new PeerDropWebRTC({
     setP2pStatus(state, label);
     if (state === 'reconnecting') {
       showToast(label);
+    }
+  },
+  onIceDiagnostics: ({ host, srflx, relay, hasTurn, iceState, openLanes, chatReady, timedOut }) => {
+    const banner = $('natWarningBanner');
+    if (!banner) return;
+    if (openLanes > 0 && chatReady) {
+      banner.classList.add('hidden');
+      return;
+    }
+    if (timedOut || iceState === 'failed' || iceState === 'disconnected') {
+      banner.classList.remove('hidden');
+      $('natWarningTitle').textContent = hasTurn
+        ? 'Đang gặp trễ / lỗi kết nối P2P giữa 2 mạng'
+        : 'Chưa nối được P2P trực tiếp giữa 4G ↔ Wi-Fi (Symmetric NAT)';
+      $('natWarningDetail').textContent = hasTurn
+        ? `Ứng viên ICE: LAN=${host}, STUN=${srflx}, TURN=${relay} (state=${iceState}). Bấm "Thử nối lại ICE" hoặc kiểm tra thông số TURN.`
+        : `Ứng viên ICE: LAN=${host}, STUN=${srflx}, TURN=0. Nhà mạng 4G thường chặn STUN trực tiếp — hãy bấm "Thêm TURN 4G" (Metered miễn phí) hoặc phát Wi-Fi Hotspot từ điện thoại cho Laptop.`;
     }
   },
   onStatsUpdate: ({ candidateType, protocol, rttMs, mbps, openLanes }) => {
@@ -236,10 +274,17 @@ const rtc = new PeerDropWebRTC({
   onVerificationCode: (code) => {
     $('sasCodeValue').textContent = code;
   },
-  onFileChannelsOpen: (channels) => {
+  onFileChannelsOpen: (channels, firstTime) => {
     transferManager.setChannels(channels);
     setP2pStatus('connected', 'Đã kết nối P2P trực tiếp');
-    showToast('Kênh truyền 4-Lane P2P đã sẵn sàng!');
+    updateLaneConduitHud(channels.filter((c) => c && c.readyState === 'open').length);
+    if (!chatManager.isReady() && transferManager.isReady()) {
+      chatManager.onStatusChange(true);
+      chatManager.flushPending();
+    }
+    if (firstTime) {
+      showToast('Kênh truyền 4-Lane P2P đã sẵn sàng!');
+    }
   },
   onFileMessage: (data) => transferManager.handleMessage(data),
   onChatChannelOpen: (ch) => {
@@ -425,6 +470,7 @@ async function handleSignalingMessage(msg) {
   }
 }
 
+let wsSignalRxChain = Promise.resolve();
 function connectSignaling() {
   clearTimeout(wsReconnectTimer);
   const wsUrl = resolveSignalingWsUrl();
@@ -458,14 +504,16 @@ function connectSignaling() {
     wsReconnectTimer = setTimeout(connectSignaling, 2000);
   };
 
-  ws.onmessage = async (ev) => {
+  ws.onmessage = (ev) => {
     let msg;
     try {
       msg = JSON.parse(ev.data);
     } catch {
       return;
     }
-    await handleSignalingMessage(msg);
+    wsSignalRxChain = wsSignalRxChain
+      .then(() => handleSignalingMessage(msg))
+      .catch(() => {});
   };
 }
 
@@ -823,10 +871,31 @@ function appendChatBubble(msg) {
     box.innerHTML = '';
   }
   const bubble = document.createElement('div');
-  bubble.className = `chat-bubble ${msg.self ? 'self' : 'peer'}`;
+  bubble.className = `chat-bubble ${msg.self ? 'self' : 'peer'}${msg.pending ? ' pending' : ''}`;
   appendSafeTextWithLinks(bubble, msg.text);
   box.appendChild(bubble);
   box.scrollTop = box.scrollHeight;
+}
+
+function syncTurnUiBadge() {
+  const cfg = loadSavedTurnConfig();
+  const label = $('turnBadgeLabel');
+  if (label) {
+    label.textContent = cfg ? 'TURN 4G ✓' : 'TURN 4G';
+  }
+}
+
+function openTurnConfigModal() {
+  const cfg = loadSavedTurnConfig() || { mode: 'metered' };
+  $('turnModeSelect').value = cfg.mode === 'manual' ? 'manual' : 'metered';
+  $('turnMeteredFields').classList.toggle('hidden', $('turnModeSelect').value !== 'metered');
+  $('turnManualFields').classList.toggle('hidden', $('turnModeSelect').value !== 'manual');
+  $('turnMeteredDomain').value = cfg.domain || '';
+  $('turnMeteredKey').value = cfg.apiKey || '';
+  $('turnManualUrls').value = cfg.urls || '';
+  $('turnManualUser').value = cfg.username || '';
+  $('turnManualPass').value = cfg.credential || '';
+  $('turnConfigModal').classList.remove('hidden');
 }
 
 function prependQuickTextItem(item) {
@@ -969,7 +1038,50 @@ function bindEvents() {
     }
     rtc.close(true);
     transferManager.reset();
+    chatManager.reset();
     showPairingScreen();
+  });
+
+  const handleIceRestart = async () => {
+    showToast('Đang khởi tạo lại đường truyền ICE P2P...');
+    await rtc.requestIceRestart();
+  };
+  $('iceRestartBtn').addEventListener('click', handleIceRestart);
+  $('retryIceFromBannerBtn').addEventListener('click', handleIceRestart);
+
+  $('openTurnConfigBtn').addEventListener('click', openTurnConfigModal);
+  $('openTurnFromWarnBtn').addEventListener('click', openTurnConfigModal);
+  $('closeTurnModalBtn').addEventListener('click', () => $('turnConfigModal').classList.add('hidden'));
+  $('turnModeSelect').addEventListener('change', (e) => {
+    const mode = e.target.value;
+    $('turnMeteredFields').classList.toggle('hidden', mode !== 'metered');
+    $('turnManualFields').classList.toggle('hidden', mode !== 'manual');
+  });
+  $('saveTurnConfigBtn').addEventListener('click', async () => {
+    const mode = $('turnModeSelect').value;
+    const payload =
+      mode === 'metered'
+        ? {
+            mode: 'metered',
+            domain: $('turnMeteredDomain').value.trim(),
+            apiKey: $('turnMeteredKey').value.trim(),
+          }
+        : {
+            mode: 'manual',
+            urls: $('turnManualUrls').value.trim(),
+            username: $('turnManualUser').value.trim(),
+            credential: $('turnManualPass').value.trim(),
+          };
+    saveCustomTurnConfig(payload);
+    syncTurnUiBadge();
+    $('turnConfigModal').classList.add('hidden');
+    showToast('Đã lưu cấu hình TURN! Nếu đang kết nối, hãy bấm "Nối lại P2P".');
+  });
+  $('clearTurnConfigBtn').addEventListener('click', () => {
+    saveCustomTurnConfig(null);
+    syncTurnUiBadge();
+    $('turnConfigModal').classList.add('hidden');
+    showToast('Đã xóa cấu hình TURN tùy chỉnh.');
   });
 
   $('pickSaveDirBtn').addEventListener('click', async () => {
@@ -1076,6 +1188,7 @@ function bindEvents() {
 
 initTheme();
 initPWA();
+syncTurnUiBadge();
 bindEvents();
 drawSparkline();
 connectSignaling();

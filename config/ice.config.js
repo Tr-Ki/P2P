@@ -1,21 +1,23 @@
 /**
  * PeerDrop — ICE (STUN / TURN) & High-Throughput P2P Transfer Configuration
  *
- * File cấu hình tách riêng để dễ dàng bổ sung TURN server (ví dụ: coturn)
- * khi cần vượt Symmetric NAT / Firewall doanh nghiệp mà KHÔNG sửa code logic.
+ * File cấu hình tách riêng để dễ dàng bổ sung TURN server (ví dụ: coturn / Metered TURN)
+ * khi cần vượt Symmetric NAT (mạng 4G/5G ↔ Wi-Fi) hoặc Firewall doanh nghiệp mà KHÔNG sửa code logic.
  */
 
 export const SIGNALING_CONFIG = {
   // Để trống ('') để dùng WebSocket cùng domain (/ws) khi chạy local, Render, Fly.io hoặc VPS.
-  // Khi deploy frontend lên Vercel (không hỗ trợ WebSocket server), điền URL Signaling riêng, ví dụ:
-  // 'wss://peerdrop-signal.onrender.com/ws'
+  // Khi deploy static lên Vercel, ứng dụng tự động dùng Signaling Serverless mã hóa AES-256-GCM qua WSS.
   WS_URL: '',
 };
 
 export const ICE_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
-    // Để thêm TURN server (coturn), bỏ comment và điền thông tin máy chủ của bạn:
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    // Để thêm TURN server cố định (coturn / Metered), bỏ comment và điền thông tin máy chủ của bạn:
     // {
     //   urls: [
     //     'turn:turn.yourdomain.com:3478?transport=udp',

@@ -261,6 +261,7 @@ export class ServerlessSignalClient {
     this.reconnectTimer = null;
     this.pendingSubacks = new Map();
     this.closedIntentionally = false;
+    this._rxQueue = Promise.resolve();
 
     this.resetRoomState();
   }
@@ -299,7 +300,7 @@ export class ServerlessSignalClient {
     for (let attempt = 0; attempt < this.brokers.length; attempt++) {
       const url = this.brokers[(this.brokerIndex + attempt) % this.brokers.length];
       try {
-        await this._connectSingleBroker(url, 4500);
+        await this._connectSingleBroker(url, 7000);
         this.brokerIndex = (this.brokerIndex + attempt) % this.brokers.length;
         this.onStatusChange('ok', 'Signaling Serverless sẵn sàng');
         return true;
@@ -368,7 +369,7 @@ export class ServerlessSignalClient {
         }
       };
 
-      ws.onmessage = async (ev) => {
+      ws.onmessage = (ev) => {
         const chunk =
           ev.data instanceof ArrayBuffer
             ? new Uint8Array(ev.data)
@@ -381,6 +382,7 @@ export class ServerlessSignalClient {
         const { packets, remainder } = parseMqttPackets(this.rxBuffer);
         this.rxBuffer = remainder;
 
+        // Xử lý tuần tự qua FIFO queue để welcome -> rtc.start(false) luôn xong trước offer/ice
         for (const pkt of packets) {
           if (pkt.type === 'connack') {
             if (pkt.returnCode !== 0) {
@@ -405,7 +407,9 @@ export class ServerlessSignalClient {
               pending.resolve(true);
             }
           } else if (pkt.type === 'publish') {
-            await this._handlePublish(pkt.topic, pkt.payload);
+            this._rxQueue = this._rxQueue
+              .then(() => this._handlePublish(pkt.topic, pkt.payload))
+              .catch(() => {});
           }
         }
       };

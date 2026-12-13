@@ -55,6 +55,13 @@
             <span id="signalText">Đang kết nối Signaling...</span>
           </div>
 
+          <button type="button" class="btn btn-outline btn-sm" id="openTurnConfigBtn" title="Cấu hình TURN Relay giúp vượt mạng 4G / Firewall">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            </svg>
+            <span id="turnBadgeLabel">TURN 4G</span>
+          </button>
+
           <button type="button" class="btn btn-outline btn-sm" id="installPwaBtn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
@@ -286,6 +293,10 @@
             </div>
 
             <div class="row-gap">
+              <button type="button" class="btn btn-outline btn-sm" id="iceRestartBtn" title="Khởi tạo lại kết nối WebRTC ICE khi mạng chập chờn hoặc chuyển 4G/Wi-Fi">
+                <span>Nối lại P2P</span>
+              </button>
+
               <button type="button" class="btn btn-outline btn-sm" id="pickSaveDirBtn" title="Dùng File System Access API để ghi thẳng file >=1GB ra ổ đĩa không tốn RAM">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/>
@@ -296,6 +307,18 @@
               <button type="button" class="btn btn-danger btn-sm" id="disconnectBtn">
                 <span>Ngắt kết nối</span>
               </button>
+            </div>
+          </div>
+
+          <!-- Cross-Network NAT Diagnostic Banner -->
+          <div id="natWarningBanner" class="nat-banner hidden" role="alert">
+            <div class="nat-banner-body">
+              <strong id="natWarningTitle">Đang dò đường truyền xuyên mạng (4G ↔ Wi-Fi)...</strong>
+              <span id="natWarningDetail">Đang thử STUN hole-punching trực tiếp giữa 2 thiết bị.</span>
+            </div>
+            <div class="row-gap">
+              <button type="button" class="btn btn-outline btn-sm" id="retryIceFromBannerBtn">Thử nối lại ICE</button>
+              <button type="button" class="btn btn-sm" id="openTurnFromWarnBtn">Thêm TURN 4G</button>
             </div>
           </div>
 
@@ -364,7 +387,10 @@
 
               <!-- Realtime Chat -->
               <div class="card" id="wsChatPanel">
-                <h2 class="card-title">Chat Realtime (DataChannel riêng)</h2>
+                <div class="row-gap" style="justify-content:space-between;margin-bottom:4px;">
+                  <h2 class="card-title" style="margin:0;">Chat Realtime (DataChannel riêng)</h2>
+                  <span class="chat-status-pill mono" id="chatStatusBadge">Đang mở kênh...</span>
+                </div>
                 <p class="card-desc">Trao đổi trực tiếp P2P, không lưu trữ trên máy chủ.</p>
 
                 <div id="chatMessages" class="chat-box" aria-live="polite">
@@ -420,6 +446,58 @@
           <div>
             <strong style="color:var(--text);">Trên Android (Chrome / Edge):</strong><br />
             Mở menu <strong>⋮</strong> góc phải → chọn <strong>Cài đặt ứng dụng (Install app)</strong>. Sau khi cài, bạn có thể bấm <em>Chia sẻ → PeerDrop</em> từ bất kỳ app nào!
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TURN Relay Configuration Modal (4G / Symmetric NAT) -->
+    <div id="turnConfigModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="turnModalTitle">
+      <div class="modal-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <h3 id="turnModalTitle" style="margin:0;font-size:15px;">Cấu hình TURN Relay (Vượt 4G ↔ Wi-Fi)</h3>
+          <button type="button" class="btn btn-outline btn-sm" id="closeTurnModalBtn">Đóng</button>
+        </div>
+        <p style="margin:0;font-size:12px;color:var(--text-muted);">
+          Khi gửi giữa 4G (Symmetric NAT) và Wi-Fi bị nhà mạng chặn STUN, WebRTC cần TURN Relay (mã hóa DTLS đầu cuối). Bạn có thể lấy miễn phí 20GB/tháng tại <strong>metered.ca</strong> hoặc nhập server <strong>coturn</strong> riêng.
+        </p>
+        <div style="display:grid;gap:10px;">
+          <div>
+            <label for="turnModeSelect" class="field-label">Kiểu cấu hình</label>
+            <select id="turnModeSelect" class="input">
+              <option value="metered">Metered TURN API Key (Miễn phí 20GB/tháng)</option>
+              <option value="manual">Coturn / TURN URL thủ công</option>
+            </select>
+          </div>
+          <div id="turnMeteredFields" style="display:grid;gap:8px;">
+            <div>
+              <label for="turnMeteredDomain" class="field-label">Metered App Domain (VD: myapp.metered.live)</label>
+              <input id="turnMeteredDomain" type="text" class="input mono" placeholder="myapp.metered.live" />
+            </div>
+            <div>
+              <label for="turnMeteredKey" class="field-label">Metered API Key</label>
+              <input id="turnMeteredKey" type="password" class="input mono" placeholder="Nhập API Key từ dashboard.metered.ca" />
+            </div>
+          </div>
+          <div id="turnManualFields" class="hidden" style="display:grid;gap:8px;">
+            <div>
+              <label for="turnManualUrls" class="field-label">TURN URL(s) (mỗi dòng 1 URL)</label>
+              <textarea id="turnManualUrls" class="textarea mono" rows="2" placeholder="turn:turn.domain.com:3478?transport=tcp&#10;turns:turn.domain.com:5349?transport=tcp"></textarea>
+            </div>
+            <div class="grid-2" style="gap:8px;">
+              <div>
+                <label for="turnManualUser" class="field-label">Username</label>
+                <input id="turnManualUser" type="text" class="input mono" placeholder="username" />
+              </div>
+              <div>
+                <label for="turnManualPass" class="field-label">Credential / Password</label>
+                <input id="turnManualPass" type="password" class="input mono" placeholder="password" />
+              </div>
+            </div>
+          </div>
+          <div class="row-gap" style="justify-content:flex-end;">
+            <button type="button" class="btn btn-danger btn-sm" id="clearTurnConfigBtn">Xóa TURN</button>
+            <button type="button" class="btn btn-sm" id="saveTurnConfigBtn">Lưu &amp; Áp dụng</button>
           </div>
         </div>
       </div>
