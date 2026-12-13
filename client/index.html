@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PeerDrop — Truyền File & Chat P2P Trực Tiếp</title>
+    <meta
+      name="description"
+      content="Truyền file dung lượng lớn (>=1GB), chat realtime và gửi link nhanh P2P trực tiếp giữa 2 thiết bị qua WebRTC. Dữ liệu không đi qua server."
+    />
+    <meta name="theme-color" content="#0b0f17" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/css/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="brand">
+          <img src="/icon.svg" alt="PeerDrop" class="brand-logo" />
+          <div>
+            <h1 class="brand-title">PeerDrop</h1>
+            <p class="brand-sub">P2P WebRTC trực tiếp · Dữ liệu không qua server</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="pill" id="signalStatusPill" role="status" aria-live="polite">
+            <span class="dot dot-warn" id="signalDot"></span>
+            <span id="signalText">Đang kết nối Signaling...</span>
+          </div>
+
+          <button type="button" class="btn btn-outline btn-sm hidden" id="installPwaBtn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
+            </svg>
+            <span>Cài App</span>
+          </button>
+
+          <button type="button" class="btn btn-outline btn-sm" id="themeToggleBtn" aria-label="Đổi giao diện sáng/tối">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>
+            </svg>
+            <span id="themeLabel">Giao diện Sáng</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- SCREEN 1: PAIRING (CREATE / JOIN / SERVERLESS MANUAL) -->
+      <main id="pairingScreen">
+        <div style="display: grid; gap: 16px;">
+          <div class="row-gap" style="justify-content: space-between;">
+            <div class="tabs" role="tablist" aria-label="Chế độ ghép đôi">
+              <button type="button" class="tab-btn active" role="tab" aria-selected="true" id="tabSignalingMode">
+                Phòng 6 ký tự / QR
+              </button>
+              <button type="button" class="tab-btn" role="tab" aria-selected="false" id="tabManualMode">
+                Không cần Server (Thủ công)
+              </button>
+            </div>
+
+            <div style="width: 240px; max-width: 100%;">
+              <label for="deviceNameInput" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;">Tên thiết bị của bạn</label>
+              <input
+                id="deviceNameInput"
+                type="text"
+                maxlength="40"
+                class="input"
+                placeholder="Tên thiết bị (ví dụ: Laptop Kiên)"
+              />
+            </div>
+          </div>
+
+          <!-- Signaling Mode -->
+          <section id="signalingPanel" class="grid-2" aria-label="Tạo hoặc vào phòng P2P">
+            <!-- Create Room -->
+            <div class="card">
+              <h2 class="card-title">Tạo phòng mới</h2>
+              <p class="card-desc">
+                Sinh mã 6 ký tự (hết hạn sau 10 phút, tối đa 2 thiết bị) để thiết bị kia quét QR hoặc nhập mã.
+              </p>
+
+              <div id="createInitialBox">
+                <button type="button" class="btn" id="createRoomBtn" style="width: 100%;">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                    <path d="M12 5v14M5 12h14"/>
+                  </svg>
+                  <span>Tạo mã phòng &amp; QR Code</span>
+                </button>
+              </div>
+
+              <div id="waitingBox" class="waiting-box hidden">
+                <div class="room-code-display mono" id="roomCodeDisplay">------</div>
+                <div class="qr-frame">
+                  <canvas id="roomQrCanvas" aria-label="Mã QR vào phòng"></canvas>
+                </div>
+                <p id="roomTimerText" style="margin:0;font-size:12px;color:var(--text-muted);">
+                  Đang chờ thiết bị thứ 2 kết nối (còn 10:00)...
+                </p>
+                <div class="row-gap" style="justify-content:center;">
+                  <button type="button" class="btn btn-outline btn-sm" id="copyRoomCodeBtn">Sao chép mã</button>
+                  <button type="button" class="btn btn-outline btn-sm" id="copyRoomLinkBtn">Sao chép link</button>
+                  <button type="button" class="btn btn-danger btn-sm" id="cancelRoomBtn">Hủy phòng</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Join Room -->
+            <div class="card">
+              <h2 class="card-title">Vào phòng có sẵn</h2>
+              <p class="card-desc">
+                Nhập mã 6 ký tự hiển thị trên thiết bị kia hoặc mở camera quét mã QR trực tiếp.
+              </p>
+
+              <form id="joinRoomForm" style="display:grid;gap:12px;">
+                <div>
+                  <label for="joinCodeInput" class="field-label">Mã phòng (6 ký tự)</label>
+                  <input
+                    id="joinCodeInput"
+                    type="text"
+                    maxlength="6"
+                    autocomplete="off"
+                    class="input mono code-input"
+                    placeholder="VD: A7K9P2"
+                  />
+                </div>
+
+                <div class="grid-2" style="gap:10px;">
+                  <button type="submit" class="btn" id="joinRoomBtn">
+                    <span>Kết nối vào phòng</span>
+                  </button>
+                  <button type="button" class="btn btn-outline" id="scanQrBtn">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                      <path d="M3 7V5a2 2 0 012-2h2M17 3h2a2 2 0 012 2v2M21 17v2a2 2 0 01-2 2h-2M7 21H5a2 2 0 01-2-2v-2"/>
+                      <rect x="7" y="7" width="10" height="10" rx="1"/>
+                    </svg>
+                    <span>Quét QR Camera</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </section>
+
+          <!-- Serverless Manual Mode -->
+          <section id="manualPanel" class="grid-2 hidden" aria-label="Ghép đôi thủ công không cần server">
+            <div class="card">
+              <h2 class="card-title">Bước 1 · Thiết bị tạo kết nối (Host)</h2>
+              <p class="card-desc">
+                Không cần server trung gian: tạo gói Offer chứa SDP &amp; ICE rồi gửi/quét QR sang máy kia, sau đó dán lại Answer.
+              </p>
+
+              <div style="display:grid;gap:10px;">
+                <button type="button" class="btn" id="manualCreateOfferBtn">Tạo SDP Offer thủ công</button>
+
+                <div id="manualOfferOutputWrap" class="hidden" style="display:grid;gap:8px;">
+                  <label for="manualOfferOut" class="field-label">Gói SDP Offer (gửi cho thiết bị nhận)</label>
+                  <textarea id="manualOfferOut" class="textarea mono" readonly rows="3"></textarea>
+                  <div class="row-gap">
+                    <button type="button" class="btn btn-outline btn-sm" id="copyManualOfferBtn">Copy Offer</button>
+                    <button type="button" class="btn btn-outline btn-sm" id="showManualOfferQrBtn">Hiện QR Offer</button>
+                  </div>
+                  <div id="manualOfferQrBox" class="qr-frame hidden" style="justify-self:center;">
+                    <canvas id="manualOfferQrCanvas"></canvas>
+                  </div>
+
+                  <label for="manualAnswerIn" class="field-label" style="margin-top:6px;">Dán SDP Answer từ máy kia</label>
+                  <textarea id="manualAnswerIn" class="textarea mono" rows="3" placeholder="Dán chuỗi PD1:... nhận từ máy nhận"></textarea>
+                  <div class="row-gap">
+                    <button type="button" class="btn btn-accent btn-sm" id="manualApplyAnswerBtn">Hoàn tất kết nối P2P</button>
+                    <button type="button" class="btn btn-outline btn-sm" id="scanManualAnswerQrBtn">Quét QR Answer</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Bước 2 · Thiết bị nhận kết nối (Guest)</h2>
+              <p class="card-desc">
+                Dán hoặc quét QR gói Offer từ Host để sinh gói Answer trả lại cho Host.
+              </p>
+
+              <div style="display:grid;gap:10px;">
+                <label for="manualOfferIn" class="field-label">Dán SDP Offer từ Host</label>
+                <textarea id="manualOfferIn" class="textarea mono" rows="3" placeholder="Dán chuỗi PD1:... nhận từ máy tạo"></textarea>
+                <div class="row-gap">
+                  <button type="button" class="btn" id="manualAcceptOfferBtn">Tạo SDP Answer</button>
+                  <button type="button" class="btn btn-outline btn-sm" id="scanManualOfferQrBtn">Quét QR Offer</button>
+                </div>
+
+                <div id="manualAnswerOutputWrap" class="hidden" style="display:grid;gap:8px;">
+                  <label for="manualAnswerOut" class="field-label">Gói SDP Answer (gửi lại cho Host)</label>
+                  <textarea id="manualAnswerOut" class="textarea mono" readonly rows="3"></textarea>
+                  <div class="row-gap">
+                    <button type="button" class="btn btn-outline btn-sm" id="copyManualAnswerBtn">Copy Answer</button>
+                    <button type="button" class="btn btn-outline btn-sm" id="showManualAnswerQrBtn">Hiện QR Answer</button>
+                  </div>
+                  <div id="manualAnswerQrBox" class="qr-frame hidden" style="justify-self:center;">
+                    <canvas id="manualAnswerQrCanvas"></canvas>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <!-- SCREEN 2: CONNECTED P2P WORKSPACE (FILE TRANSFER + CHAT + CLIPBOARD) -->
+      <section id="connectedScreen" class="hidden" aria-label="Không gian truyền file và chat P2P">
+        <div style="display:grid;gap:16px;">
+          <!-- Session & Security Status Bar -->
+          <div class="session-bar">
+            <div class="row-gap">
+              <div class="pill" id="p2pStatusPill" role="status" aria-live="polite">
+                <span class="dot dot-warn" id="p2pStatusDot"></span>
+                <span id="p2pStatusText">Đang kết nối P2P...</span>
+              </div>
+
+              <div class="pill mono" id="transportStatsPill" title="Loại đường truyền lấy từ RTCPeerConnection.getStats()">
+                <span>Đường truyền: --</span>
+              </div>
+
+              <div class="sas-badge mono" id="sasCodeBadge" title="Đối chiếu 4 chữ số này trên cả 2 thiết bị để xác nhận kết nối DTLS an toàn, không có kẻ xen giữa">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+                <span>Mã xác nhận: <strong id="sasCodeValue">----</strong></span>
+              </div>
+            </div>
+
+            <div class="row-gap">
+              <button type="button" class="btn btn-outline btn-sm" id="pickSaveDirBtn" title="Dùng File System Access API để ghi thẳng file >=1GB ra ổ đĩa không tốn RAM">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <path d="M3 7a2 2 0 012-2h5l2 2h7a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z"/>
+                </svg>
+                <span id="saveDirLabel">Lưu trực tiếp đĩa (≥1GB)</span>
+              </button>
+
+              <button type="button" class="btn btn-danger btn-sm" id="disconnectBtn">
+                <span>Ngắt kết nối</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Workspace Grid -->
+          <div class="workspace-grid">
+            <!-- Left: File Transfer -->
+            <div class="card">
+              <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+                <div>
+                  <h2 class="card-title">Truyền File P2P (Chunk 16KB · SHA-256)</h2>
+                  <p class="card-desc" style="margin-bottom:0;">
+                    Kết nối với <strong id="remotePeerName">Thiết bị đối tác</strong> · Hỗ trợ nhiều file cùng lúc &amp; file ≥ 1GB.
+                  </p>
+                </div>
+              </div>
+
+              <div class="dropzone" id="fileDropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc bấm để chọn nhiều file">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" style="margin-bottom:8px;" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"/>
+                </svg>
+                <div style="font-weight:600;margin-bottom:4px;">Kéo thả nhiều file vào đây hoặc bấm để chọn</div>
+                <div style="font-size:12px;color:var(--text-muted);">
+                  Dữ liệu truyền trực tiếp mã hóa DTLS giữa 2 máy, kiểm tra toàn vẹn bằng SHA-256
+                </div>
+                <input id="filePickerInput" type="file" multiple class="hidden" />
+              </div>
+
+              <div id="transferList" class="transfer-list"></div>
+            </div>
+
+            <!-- Right: Quick Text / Clipboard + Realtime Chat -->
+            <div style="display:grid;gap:16px;">
+              <!-- Quick Text / Link / Clipboard -->
+              <div class="card">
+                <h2 class="card-title">Gửi nhanh Text / Link / Clipboard</h2>
+                <p class="card-desc">Gửi tức thì đường link hoặc đoạn văn bản sang thiết bị kia để sao chép 1 chạm.</p>
+
+                <div class="input-row">
+                  <input id="quickTextInput" type="text" class="input" placeholder="Dán link hoặc văn bản cần gửi nhanh..." />
+                  <button type="button" class="btn btn-outline btn-sm" id="pasteSendClipboardBtn" title="Đọc clipboard và gửi ngay">
+                    Dán &amp; Gửi
+                  </button>
+                  <button type="button" class="btn btn-sm" id="sendQuickTextBtn">Gửi</button>
+                </div>
+
+                <div id="quickTextList" class="quick-list"></div>
+              </div>
+
+              <!-- Realtime Chat (separate DataChannel) -->
+              <div class="card">
+                <h2 class="card-title">Chat Realtime (DataChannel riêng)</h2>
+                <p class="card-desc">Trao đổi trực tiếp P2P, không lưu trữ trên máy chủ.</p>
+
+                <div id="chatMessages" class="chat-box" aria-live="polite">
+                  <div style="margin:auto;font-size:12px;color:var(--text-muted);">Chưa có tin nhắn nào.</div>
+                </div>
+
+                <form id="chatForm" class="input-row" style="margin-top:10px;">
+                  <label for="chatInput" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;">Nội dung tin nhắn</label>
+                  <input id="chatInput" type="text" class="input" placeholder="Nhập tin nhắn P2P..." autocomplete="off" />
+                  <button type="submit" class="btn">Gửi</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- QR Camera Scanner Modal -->
+    <div id="qrScannerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="qrModalTitle">
+      <div class="modal-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <h3 id="qrModalTitle" style="margin:0;font-size:15px;">Quét mã QR bằng Camera</h3>
+          <button type="button" class="btn btn-outline btn-sm" id="closeQrModalBtn">Đóng</button>
+        </div>
+        <div id="qrReaderMount" style="width:100%;min-height:240px;border-radius:10px;overflow:hidden;background:#000;"></div>
+        <p style="margin:0;font-size:12px;color:var(--text-muted);">
+          Đưa camera hướng vào mã QR trên thiết bị còn lại (yêu cầu HTTPS hoặc localhost).
+        </p>
+      </div>
+    </div>
+
+    <!-- Toast container -->
+    <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+    <script src="/vendor/qrcode.js"></script>
+    <script src="/vendor/html5-qrcode.min.js"></script>
+    <script type="module" src="/js/app.js"></script>
+  </body>
+</html>

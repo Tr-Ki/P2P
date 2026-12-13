@@ -1,0 +1,736 @@
+import { PeerChatManager } from './chat.js';
+import { decodeManualBundle, encodeManualBundle, waitForIceGatheringComplete } from './manual.js';
+import { FileTransferManager, formatBytes, formatEta } from './transfer.js';
+import { PeerDropWebRTC } from './webrtc.js';
+
+const $ = (id) => document.getElementById(id);
+
+// ==================== TOAST & THEME & PWA ====================
+function showToast(message) {
+  const container = $('toastContainer');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = String(message);
+  container.appendChild(el);
+  setTimeout(() => {
+    el.remove();
+  }, 3800);
+}
+
+function initTheme() {
+  const saved = localStorage.getItem('peerdrop_theme') || 'dark';
+  document.documentElement.setAttribute('data-theme', saved);
+  $('themeLabel').textContent = saved === 'dark' ? 'Giao diện Sáng' : 'Giao diện Tối';
+
+  $('themeToggleBtn').addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    const next = cur === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    localStorage.setItem('peerdrop_theme', next);
+    $('themeLabel').textContent = next === 'dark' ? 'Giao diện Sáng' : 'Giao diện Tối';
+  });
+}
+
+function initPWA() {
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  let deferredPrompt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    $('installPwaBtn').classList.remove('hidden');
+  });
+  $('installPwaBtn').addEventListener('click', async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    await deferredPrompt.userChoice;
+    deferredPrompt = null;
+    $('installPwaBtn').classList.add('hidden');
+  });
+}
+
+// ==================== APP STATE ====================
+let ws = null;
+let wsReconnectTimer = null;
+let activeRoomCode = '';
+let roomExpiresAt = 0;
+let roomCountdownTimer = null;
+let manualModeActive = false;
+let qrScanner = null;
+
+function setSignalStatus(state, label) {
+  const dot = $('signalDot');
+  dot.className = 'dot ' + (state === 'ok' ? 'dot-ok' : state === 'error' ? 'dot-danger' : 'dot-warn');
+  $('signalText').textContent = label;
+}
+
+function setP2pStatus(state, label) {
+  const dot = $('p2pStatusDot');
+  dot.className =
+    'dot ' +
+    (state === 'connected'
+      ? 'dot-ok'
+      : state === 'disconnected'
+        ? 'dot-danger'
+        : 'dot-warn');
+  $('p2pStatusText').textContent = label;
+}
+
+function showConnectedWorkspace(peerName) {
+  $('pairingScreen').classList.add('hidden');
+  $('connectedScreen').classList.remove('hidden');
+  $('remotePeerName').textContent = peerName || 'Thiết bị đối tác';
+}
+
+function showPairingScreen() {
+  $('connectedScreen').classList.add('hidden');
+  $('pairingScreen').classList.remove('hidden');
+  $('createInitialBox').classList.remove('hidden');
+  $('waitingBox').classList.add('hidden');
+  $('sasCodeValue').textContent = '----';
+  $('transportStatsPill').textContent = 'Đường truyền: --';
+  $('transferList').innerHTML = '';
+  $('quickTextList').innerHTML = '';
+  $('chatMessages').innerHTML =
+    '<div style="margin:auto;font-size:12px;color:var(--text-muted);">Chưa có tin nhắn nào.</div>';
+  clearInterval(roomCountdownTimer);
+  activeRoomCode = '';
+}
+
+// ==================== MANAGERS (WEBRTC + TRANSFER + CHAT) ====================
+const transferManager = new FileTransferManager({
+  onTransferUpdate: renderTransferItem,
+  onToast: showToast,
+});
+
+const chatManager = new PeerChatManager({
+  onChatMessage: appendChatBubble,
+  onQuickText: prependQuickTextItem,
+  onToast: showToast,
+});
+
+const rtc = new PeerDropWebRTC({
+  onSignal: (signalType, payload) => {
+    if (!manualModeActive && ws && ws.readyState === 1) {
+      ws.send(JSON.stringify({ type: 'signal', signalType, payload }));
+    }
+  },
+  onStateChange: (state, label) => {
+    setP2pStatus(state, label);
+    if (state === 'reconnecting') {
+      showToast(label);
+    }
+  },
+  onStatsUpdate: ({ candidateType, protocol, rttMs }) => {
+    const labelMap = {
+      host: 'LAN trực tiếp (host)',
+      srflx: 'NAT Traversal (srflx)',
+      prflx: 'Peer Reflexive (prflx)',
+      relay: 'TURN Relay (relay)',
+    };
+    const pathName = labelMap[candidateType] || candidateType;
+    const rttText = rttMs !== null ? ` · ${rttMs}ms` : '';
+    $('transportStatsPill').textContent = `${pathName} · ${String(protocol).toUpperCase()}${rttText}`;
+  },
+  onVerificationCode: (code) => {
+    $('sasCodeValue').textContent = code;
+  },
+  onFileChannelOpen: (ch) => {
+    transferManager.setChannel(ch);
+    setP2pStatus('connected', 'Đã kết nối P2P trực tiếp');
+    showToast('Kênh truyền file P2P đã sẵn sàng!');
+  },
+  onFileMessage: (data) => transferManager.handleMessage(data),
+  onChatChannelOpen: (ch) => {
+    chatManager.setChannel(ch);
+  },
+  onChatMessage: (raw) => chatManager.handleMessage(raw),
+});
+
+// ==================== SIGNALING WEBSOCKET ====================
+function connectSignaling() {
+  clearTimeout(wsReconnectTimer);
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
+
+  ws.onopen = () => {
+    setSignalStatus('ok', 'Signaling sẵn sàng');
+    // Tự động tham gia phòng nếu mở từ link chia sẻ (?room=XXXXXX)
+    const params = new URLSearchParams(location.search);
+    const sharedRoom = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (sharedRoom.length === 6 && !activeRoomCode) {
+      $('joinCodeInput').value = sharedRoom;
+      history.replaceState({}, '', location.pathname);
+      joinRoomWithCode(sharedRoom);
+    }
+  };
+
+  ws.onclose = () => {
+    setSignalStatus('error', 'Mất Signaling — đang thử lại...');
+    wsReconnectTimer = setTimeout(connectSignaling, 2500);
+  };
+
+  ws.onmessage = async (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'error') {
+      showToast(msg.message);
+      return;
+    }
+
+    if (msg.type === 'room_created') {
+      activeRoomCode = msg.code;
+      roomExpiresAt = msg.expiresAt;
+      $('createInitialBox').classList.add('hidden');
+      $('waitingBox').classList.remove('hidden');
+      $('roomCodeDisplay').textContent = msg.code;
+
+      const shareUrl = `${location.origin}/?room=${msg.code}`;
+      if (window.QRCode?.toCanvas) {
+        window.QRCode.toCanvas($('roomQrCanvas'), shareUrl, { width: 176, margin: 1 });
+      }
+      startRoomCountdown();
+      return;
+    }
+
+    if (msg.type === 'peer_joined') {
+      manualModeActive = false;
+      clearInterval(roomCountdownTimer);
+      showConnectedWorkspace(msg.peerName);
+      // Host bắt đầu bắt tay WebRTC: tạo DataChannels + SDP Offer
+      await rtc.start(true);
+      return;
+    }
+
+    if (msg.type === 'room_joined') {
+      manualModeActive = false;
+      activeRoomCode = msg.code;
+      showConnectedWorkspace(msg.peerName);
+      // Guest chuẩn bị PeerConnection chờ SDP Offer từ Host
+      await rtc.start(false);
+      return;
+    }
+
+    if (msg.type === 'signal') {
+      await rtc.handleSignal(msg.signalType, msg.payload);
+      return;
+    }
+
+    if (msg.type === 'room_expired') {
+      showToast(msg.message || 'Mã phòng đã hết hạn.');
+      if (!$('connectedScreen').classList.contains('hidden')) {
+        // Nếu đã kết nối P2P rồi thì không cần ngắt P2P vì phòng signaling chỉ dùng để bắt tay!
+      } else {
+        showPairingScreen();
+      }
+      return;
+    }
+
+    if (msg.type === 'peer_left') {
+      showToast('Thiết bị bên kia đã rời phòng.');
+      rtc.close(true);
+      transferManager.reset();
+      showPairingScreen();
+    }
+  };
+}
+
+function startRoomCountdown() {
+  clearInterval(roomCountdownTimer);
+  const update = () => {
+    const remMs = Math.max(0, roomExpiresAt - Date.now());
+    const totalSec = Math.ceil(remMs / 1000);
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+    const ss = String(totalSec % 60).padStart(2, '0');
+    $('roomTimerText').textContent =
+      remMs > 0
+        ? `Đang chờ thiết bị thứ 2 kết nối (hết hạn sau ${mm}:${ss})...`
+        : 'Mã phòng đã hết hạn.';
+    if (remMs <= 0) clearInterval(roomCountdownTimer);
+  };
+  update();
+  roomCountdownTimer = setInterval(update, 1000);
+}
+
+function getDeviceName(fallback) {
+  return $('deviceNameInput').value.trim() || fallback;
+}
+
+function joinRoomWithCode(rawCode) {
+  const code = String(rawCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length !== 6) {
+    showToast('Vui lòng nhập đủ 6 ký tự mã phòng.');
+    return;
+  }
+  if (!ws || ws.readyState !== 1) {
+    showToast('Signaling chưa sẵn sàng, vui lòng đợi 1 giây.');
+    return;
+  }
+  ws.send(JSON.stringify({ type: 'join_room', code, name: getDeviceName('Thiết bị nhận') }));
+}
+
+// ==================== QR CAMERA SCANNER ====================
+async function openQrScanner(onDecoded) {
+  if (!window.Html5Qrcode) {
+    showToast('Không tải được thư viện quét QR.');
+    return;
+  }
+  $('qrScannerModal').classList.remove('hidden');
+  qrScanner = new window.Html5Qrcode('qrReaderMount');
+  try {
+    await qrScanner.start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: { width: 230, height: 230 } },
+      async (decodedText) => {
+        await closeQrScanner();
+        onDecoded(decodedText);
+      },
+      () => {}
+    );
+  } catch {
+    showToast('Không mở được camera (hãy cấp quyền camera hoặc dùng HTTPS/localhost).');
+    await closeQrScanner();
+  }
+}
+
+async function closeQrScanner() {
+  $('qrScannerModal').classList.add('hidden');
+  if (qrScanner) {
+    try {
+      await qrScanner.stop();
+      qrScanner.clear();
+    } catch {}
+    qrScanner = null;
+  }
+}
+
+function handleScannedPairingText(decodedText) {
+  try {
+    const url = new URL(decodedText);
+    const room = url.searchParams.get('room');
+    if (room) {
+      $('joinCodeInput').value = room.toUpperCase();
+      joinRoomWithCode(room);
+      return;
+    }
+  } catch {}
+  const maybeCode = decodedText.trim().toUpperCase();
+  if (/^[A-Z0-9]{6}$/.test(maybeCode)) {
+    $('joinCodeInput').value = maybeCode;
+    joinRoomWithCode(maybeCode);
+  } else {
+    showToast('QR không chứa mã phòng PeerDrop hợp lệ.');
+  }
+}
+
+// ==================== SERVERLESS MANUAL PAIRING ====================
+async function handleManualCreateOffer() {
+  manualModeActive = true;
+  await rtc.start(true);
+  await waitForIceGatheringComplete(rtc.pc, 3500);
+  const localDesc = rtc.pc.localDescription;
+  const bundle = encodeManualBundle({
+    type: localDesc.type,
+    sdp: localDesc.sdp,
+    name: getDeviceName('Host Thủ Công'),
+  });
+  $('manualOfferOut').value = bundle;
+  $('manualOfferOutputWrap').classList.remove('hidden');
+  if (window.QRCode?.toCanvas) {
+    window.QRCode.toCanvas($('manualOfferQrCanvas'), bundle, { width: 176, margin: 1 }, () => {});
+  }
+  showToast('Đã tạo gói Offer thủ công (không qua server).');
+}
+
+async function handleManualAcceptOffer() {
+  try {
+    manualModeActive = true;
+    const offerPkg = decodeManualBundle($('manualOfferIn').value);
+    if (offerPkg.type !== 'offer') throw new Error('Gói dán vào không phải Offer.');
+
+    await rtc.start(false);
+    await rtc.handleSignal('offer', { type: offerPkg.type, sdp: offerPkg.sdp });
+    await waitForIceGatheringComplete(rtc.pc, 3500);
+
+    const localDesc = rtc.pc.localDescription;
+    const answerBundle = encodeManualBundle({
+      type: localDesc.type,
+      sdp: localDesc.sdp,
+      name: getDeviceName('Guest Thủ Công'),
+    });
+    $('manualAnswerOut').value = answerBundle;
+    $('manualAnswerOutputWrap').classList.remove('hidden');
+    if (window.QRCode?.toCanvas) {
+      window.QRCode.toCanvas($('manualAnswerQrCanvas'), answerBundle, { width: 176, margin: 1 }, () => {});
+    }
+    showConnectedWorkspace(offerPkg.name || 'Host Thủ Công');
+    showToast('Đã tạo Answer — hãy gửi lại cho máy Host.');
+  } catch (err) {
+    showToast(err?.message || 'Offer không hợp lệ.');
+  }
+}
+
+async function handleManualApplyAnswer() {
+  try {
+    const answerPkg = decodeManualBundle($('manualAnswerIn').value);
+    if (answerPkg.type !== 'answer') throw new Error('Gói dán vào không phải Answer.');
+    await rtc.handleSignal('answer', { type: answerPkg.type, sdp: answerPkg.sdp });
+    showConnectedWorkspace(answerPkg.name || 'Guest Thủ Công');
+    showToast('Đang hoàn tất kết nối P2P thủ công...');
+  } catch (err) {
+    showToast(err?.message || 'Answer không hợp lệ.');
+  }
+}
+
+// ==================== UI RENDERERS (XSS-SAFE DOM) ====================
+function renderTransferItem(tx) {
+  const list = $('transferList');
+  let row = document.getElementById(`tx_${tx.id}`);
+  if (!row) {
+    row = document.createElement('div');
+    row.id = `tx_${tx.id}`;
+    row.className = 'transfer-item';
+    list.prepend(row);
+  }
+
+  row.textContent = '';
+
+  // Header
+  const head = document.createElement('div');
+  head.className = 'transfer-head';
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'transfer-name';
+  nameEl.textContent = `${tx.direction === 'send' ? '↑ Gửi' : '↓ Nhận'}: ${tx.name}`;
+
+  const pctEl = document.createElement('span');
+  pctEl.className = 'mono';
+  pctEl.style.fontSize = '12px';
+  pctEl.textContent = `${tx.pct}%`;
+
+  head.append(nameEl, pctEl);
+
+  // Progress bar
+  const track = document.createElement('div');
+  track.className = 'progress-track';
+  const fill = document.createElement('div');
+  fill.className = 'progress-fill' + (tx.status === 'done' ? ' done' : '');
+  fill.style.width = `${tx.pct}%`;
+  track.appendChild(fill);
+
+  // Meta + Controls
+  const meta = document.createElement('div');
+  meta.className = 'transfer-meta';
+
+  const infoSpan = document.createElement('span');
+  infoSpan.className = 'mono';
+  const speedText = tx.speedBps > 0 && tx.status === 'active' ? ` · ${formatBytes(tx.speedBps)}/s` : '';
+  const etaText = tx.etaSec !== null && tx.status === 'active' ? ` · còn ${formatEta(tx.etaSec)}` : '';
+  const statusLabels = {
+    queued: 'Đang chờ',
+    active: 'Đang truyền',
+    paused: 'Tạm dừng',
+    done: tx.storageMode === 'fs-access' && tx.direction === 'receive' ? 'Đã ghi ra đĩa' : 'Hoàn tất',
+    cancelled: 'Đã hủy',
+    error: 'Lỗi truyền',
+  };
+  infoSpan.textContent = `${formatBytes(tx.transferred)} / ${formatBytes(tx.size)} · ${statusLabels[tx.status] || tx.status}${speedText}${etaText}`;
+
+  const actions = document.createElement('div');
+  actions.className = 'row-gap';
+
+  if (tx.status === 'active' || tx.status === 'queued') {
+    const pauseBtn = document.createElement('button');
+    pauseBtn.type = 'button';
+    pauseBtn.className = 'btn btn-outline btn-sm';
+    pauseBtn.textContent = 'Tạm dừng';
+    pauseBtn.addEventListener('click', () => transferManager.pauseTransfer(tx.id));
+    actions.appendChild(pauseBtn);
+  } else if (tx.status === 'paused') {
+    const resumeBtn = document.createElement('button');
+    resumeBtn.type = 'button';
+    resumeBtn.className = 'btn btn-sm';
+    resumeBtn.textContent = 'Tiếp tục';
+    resumeBtn.addEventListener('click', () => transferManager.resumeTransfer(tx.id));
+    actions.appendChild(resumeBtn);
+  }
+
+  if (tx.status === 'active' || tx.status === 'queued' || tx.status === 'paused') {
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn btn-danger btn-sm';
+    cancelBtn.textContent = 'Hủy';
+    cancelBtn.addEventListener('click', () => transferManager.cancelTransfer(tx.id));
+    actions.appendChild(cancelBtn);
+  }
+
+  if (tx.status === 'done' && tx.sha256) {
+    const shaBadge = document.createElement('span');
+    const isOk = tx.hashMatch !== false;
+    shaBadge.className = 'sha-badge mono ' + (isOk ? 'sha-ok' : 'sha-fail');
+    const shortHash = `${tx.sha256.slice(0, 8)}...${tx.sha256.slice(-6)}`;
+    shaBadge.title = `SHA-256: ${tx.sha256}`;
+    shaBadge.textContent =
+      tx.hashMatch === true
+        ? `SHA-256 Khớp ✓ (${shortHash})`
+        : tx.hashMatch === false
+          ? `SHA-256 Sai lệch ⚠`
+          : `SHA-256: ${shortHash}`;
+    actions.appendChild(shaBadge);
+  }
+
+  if (tx.status === 'done' && tx.downloadUrl) {
+    const dlLink = document.createElement('a');
+    dlLink.href = tx.downloadUrl;
+    dlLink.download = tx.name;
+    dlLink.className = 'btn btn-accent btn-sm';
+    dlLink.style.textDecoration = 'none';
+    dlLink.textContent = 'Tải lại';
+    actions.appendChild(dlLink);
+  }
+
+  meta.append(infoSpan, actions);
+  row.append(head, track, meta);
+}
+
+/**
+ * Render tin nhắn chat an toàn XSS (sử dụng textContent và tách URL hợp lệ thành thẻ <a>)
+ */
+function appendSafeTextWithLinks(container, text) {
+  const urlRegex = /(https?:\/\/[^\s<>"']+)/g;
+  let lastIdx = 0;
+  for (const match of text.matchAll(urlRegex)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIdx) {
+      container.appendChild(document.createTextNode(text.slice(lastIdx, idx)));
+    }
+    const a = document.createElement('a');
+    a.href = match[0];
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.textContent = match[0];
+    container.appendChild(a);
+    lastIdx = idx + match[0].length;
+  }
+  if (lastIdx < text.length) {
+    container.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function appendChatBubble(msg) {
+  const box = $('chatMessages');
+  if (box.children.length === 1 && box.children[0].textContent.includes('Chưa có tin nhắn')) {
+    box.innerHTML = '';
+  }
+  const bubble = document.createElement('div');
+  bubble.className = `chat-bubble ${msg.self ? 'self' : 'peer'}`;
+  appendSafeTextWithLinks(bubble, msg.text);
+  box.appendChild(bubble);
+  box.scrollTop = box.scrollHeight;
+}
+
+function prependQuickTextItem(item) {
+  const list = $('quickTextList');
+  const row = document.createElement('div');
+  row.className = 'quick-item';
+
+  const span = document.createElement('span');
+  span.className = 'quick-item-text';
+  span.textContent = `${item.self ? 'Bạn' : 'Peer'}: ${item.text}`;
+  span.title = item.text;
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'btn btn-outline btn-sm';
+  copyBtn.textContent = 'Copy';
+  copyBtn.addEventListener('click', async () => {
+    await navigator.clipboard.writeText(item.text);
+    showToast('Đã sao chép văn bản.');
+  });
+
+  row.append(span, copyBtn);
+  list.prepend(row);
+}
+
+// ==================== EVENT BINDINGS ====================
+function bindEvents() {
+  // Mode tabs
+  $('tabSignalingMode').addEventListener('click', () => {
+    $('tabSignalingMode').classList.add('active');
+    $('tabSignalingMode').setAttribute('aria-selected', 'true');
+    $('tabManualMode').classList.remove('active');
+    $('tabManualMode').setAttribute('aria-selected', 'false');
+    $('signalingPanel').classList.remove('hidden');
+    $('manualPanel').classList.add('hidden');
+  });
+
+  $('tabManualMode').addEventListener('click', () => {
+    $('tabManualMode').classList.add('active');
+    $('tabManualMode').setAttribute('aria-selected', 'true');
+    $('tabSignalingMode').classList.remove('active');
+    $('tabSignalingMode').setAttribute('aria-selected', 'false');
+    $('manualPanel').classList.remove('hidden');
+    $('signalingPanel').classList.add('hidden');
+  });
+
+  // Signaling room actions
+  $('createRoomBtn').addEventListener('click', () => {
+    if (!ws || ws.readyState !== 1) {
+      showToast('Signaling chưa kết nối.');
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'create_room', name: getDeviceName('Thiết bị gửi') }));
+  });
+
+  $('cancelRoomBtn').addEventListener('click', () => {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave_room' }));
+    showPairingScreen();
+  });
+
+  $('copyRoomCodeBtn').addEventListener('click', async () => {
+    await navigator.clipboard.writeText(activeRoomCode);
+    showToast(`Đã sao chép mã phòng ${activeRoomCode}`);
+  });
+
+  $('copyRoomLinkBtn').addEventListener('click', async () => {
+    const link = `${location.origin}/?room=${activeRoomCode}`;
+    await navigator.clipboard.writeText(link);
+    showToast('Đã sao chép đường dẫn mời vào phòng.');
+  });
+
+  $('joinCodeInput').addEventListener('input', (e) => {
+    e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  });
+
+  $('joinRoomForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    joinRoomWithCode($('joinCodeInput').value);
+  });
+
+  $('scanQrBtn').addEventListener('click', () => openQrScanner(handleScannedPairingText));
+  $('closeQrModalBtn').addEventListener('click', closeQrScanner);
+
+  // Manual serverless actions
+  $('manualCreateOfferBtn').addEventListener('click', handleManualCreateOffer);
+  $('manualAcceptOfferBtn').addEventListener('click', handleManualAcceptOffer);
+  $('manualApplyAnswerBtn').addEventListener('click', handleManualApplyAnswer);
+
+  $('copyManualOfferBtn').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('manualOfferOut').value);
+    showToast('Đã sao chép SDP Offer.');
+  });
+  $('copyManualAnswerBtn').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('manualAnswerOut').value);
+    showToast('Đã sao chép SDP Answer.');
+  });
+  $('showManualOfferQrBtn').addEventListener('click', () => {
+    $('manualOfferQrBox').classList.toggle('hidden');
+  });
+  $('showManualAnswerQrBtn').addEventListener('click', () => {
+    $('manualAnswerQrBox').classList.toggle('hidden');
+  });
+  $('scanManualOfferQrBtn').addEventListener('click', () =>
+    openQrScanner((txt) => {
+      $('manualOfferIn').value = txt;
+      showToast('Đã quét SDP Offer.');
+    })
+  );
+  $('scanManualAnswerQrBtn').addEventListener('click', () =>
+    openQrScanner((txt) => {
+      $('manualAnswerIn').value = txt;
+      showToast('Đã quét SDP Answer.');
+    })
+  );
+
+  // Connected workspace actions
+  $('disconnectBtn').addEventListener('click', () => {
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave_room' }));
+    rtc.close(true);
+    transferManager.reset();
+    showPairingScreen();
+  });
+
+  $('pickSaveDirBtn').addEventListener('click', async () => {
+    if (!window.showDirectoryPicker) {
+      showToast('Trình duyệt này chưa hỗ trợ File System Access API — sẽ dùng tải Blob tự động.');
+      return;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+      transferManager.setSaveDirectoryHandle(handle);
+      $('saveDirLabel').textContent = `Đang lưu vào: ${handle.name}`;
+      showToast(`File nhận sẽ ghi thẳng ra thư mục "${handle.name}" (không tốn RAM).`);
+    } catch {}
+  });
+
+  // Dropzone & multi-file picker
+  const dz = $('fileDropzone');
+  const picker = $('filePickerInput');
+  dz.addEventListener('click', () => picker.click());
+  dz.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      picker.click();
+    }
+  });
+  dz.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    dz.classList.add('dragover');
+  });
+  dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
+  dz.addEventListener('drop', (e) => {
+    e.preventDefault();
+    dz.classList.remove('dragover');
+    transferManager.enqueueFiles(e.dataTransfer.files);
+  });
+  picker.addEventListener('change', (e) => {
+    transferManager.enqueueFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  // Quick text & clipboard
+  $('sendQuickTextBtn').addEventListener('click', () => {
+    const inp = $('quickTextInput');
+    if (chatManager.sendQuickText(inp.value)) inp.value = '';
+  });
+  $('quickTextInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('sendQuickTextBtn').click();
+    }
+  });
+  $('pasteSendClipboardBtn').addEventListener('click', async () => {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (!clip.trim()) {
+        showToast('Clipboard đang trống.');
+        return;
+      }
+      if (chatManager.sendQuickText(clip)) {
+        showToast('Đã gửi nội dung Clipboard.');
+      }
+    } catch {
+      showToast('Trình duyệt chưa cấp quyền đọc Clipboard — hãy dán thủ công vào ô.');
+    }
+  });
+
+  // Realtime chat form
+  $('chatForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const inp = $('chatInput');
+    if (chatManager.sendChat(inp.value)) {
+      inp.value = '';
+    }
+  });
+}
+
+initTheme();
+initPWA();
+bindEvents();
+connectSignaling();

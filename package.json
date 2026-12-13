@@ -1,0 +1,17 @@
+{
+  "name": "peerdrop",
+  "version": "1.0.0",
+  "description": "PeerDrop — Pure WebRTC P2P file transfer and realtime chat with zero server data relay",
+  "type": "module",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "html5-qrcode": "^2.3.8",
+    "qrcode": "^1.5.4",
+    "ws": "^8.18.0"
+  }
+}
