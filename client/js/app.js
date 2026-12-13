@@ -1,11 +1,16 @@
 import { PeerChatManager } from './chat.js';
 import { decodeManualBundle, encodeManualBundle, waitForIceGatheringComplete } from './manual.js';
-import { FileTransferManager, formatBytes, formatEta } from './transfer.js';
+import {
+  extractFilesFromDataTransfer,
+  FileTransferManager,
+  formatBytes,
+  formatEta,
+} from './transfer.js';
 import { PeerDropWebRTC } from './webrtc.js';
 
 const $ = (id) => document.getElementById(id);
 
-// ==================== TOAST & THEME & PWA ====================
+// ==================== TOAST, THEME, SPARKLINE & PWA ====================
 function showToast(message) {
   const container = $('toastContainer');
   const el = document.createElement('div');
@@ -31,23 +36,68 @@ function initTheme() {
   });
 }
 
+let deferredPwaPrompt = null;
 function initPWA() {
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
-  let deferredPrompt = null;
+  const isStandalone =
+    window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  if (isStandalone) {
+    $('installPwaBtn').classList.add('hidden');
+  }
+
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
-    deferredPrompt = e;
+    deferredPwaPrompt = e;
     $('installPwaBtn').classList.remove('hidden');
+    $('installPwaLabel').textContent = 'Cài App ngay';
   });
+
   $('installPwaBtn').addEventListener('click', async () => {
-    if (!deferredPrompt) return;
-    deferredPrompt.prompt();
-    await deferredPrompt.userChoice;
-    deferredPrompt = null;
-    $('installPwaBtn').classList.add('hidden');
+    if (deferredPwaPrompt) {
+      deferredPwaPrompt.prompt();
+      await deferredPwaPrompt.userChoice;
+      deferredPwaPrompt = null;
+      return;
+    }
+    $('pwaHelpModal').classList.remove('hidden');
   });
+
+  $('closePwaHelpBtn').addEventListener('click', () => {
+    $('pwaHelpModal').classList.add('hidden');
+  });
+}
+
+const speedHistory = new Array(24).fill(0);
+function pushThroughputSample(bps) {
+  const mbs = bps / (1024 * 1024);
+  speedHistory.push(mbs);
+  if (speedHistory.length > 24) speedHistory.shift();
+  $('liveSpeedLabel').textContent = `${mbs.toFixed(1)} MB/s`;
+  drawSparkline();
+}
+
+function drawSparkline() {
+  const canvas = $('throughputSparkline');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const maxVal = Math.max(1, ...speedHistory);
+  ctx.beginPath();
+  for (let i = 0; i < speedHistory.length; i++) {
+    const x = (i / (speedHistory.length - 1)) * w;
+    const y = h - 2 - (speedHistory[i] / maxVal) * (h - 4);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.8;
+  ctx.stroke();
 }
 
 // ==================== APP STATE ====================
@@ -58,6 +108,28 @@ let roomExpiresAt = 0;
 let roomCountdownTimer = null;
 let manualModeActive = false;
 let qrScanner = null;
+let pendingSharedText = '';
+
+function detectDeviceType() {
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 'mobile' : 'desktop';
+}
+
+function getDeviceName(fallback) {
+  return $('deviceNameInput').value.trim() || fallback;
+}
+
+function sendPresenceUpdate() {
+  if (ws && ws.readyState === 1) {
+    ws.send(
+      JSON.stringify({
+        type: 'set_presence',
+        name: getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính'),
+        deviceType: detectDeviceType(),
+        discoverable: true,
+      })
+    );
+  }
+}
 
 function setSignalStatus(state, label) {
   const dot = $('signalDot');
@@ -90,17 +162,22 @@ function showPairingScreen() {
   $('waitingBox').classList.add('hidden');
   $('sasCodeValue').textContent = '----';
   $('transportStatsPill').textContent = 'Đường truyền: --';
+  $('liveSpeedLabel').textContent = '0.0 MB/s';
+  speedHistory.fill(0);
+  drawSparkline();
   $('transferList').innerHTML = '';
   $('quickTextList').innerHTML = '';
   $('chatMessages').innerHTML =
     '<div style="margin:auto;font-size:12px;color:var(--text-muted);">Chưa có tin nhắn nào.</div>';
   clearInterval(roomCountdownTimer);
   activeRoomCode = '';
+  sendPresenceUpdate();
 }
 
 // ==================== MANAGERS (WEBRTC + TRANSFER + CHAT) ====================
 const transferManager = new FileTransferManager({
   onTransferUpdate: renderTransferItem,
+  onThroughputSample: pushThroughputSample,
   onToast: showToast,
 });
 
@@ -122,7 +199,7 @@ const rtc = new PeerDropWebRTC({
       showToast(label);
     }
   },
-  onStatsUpdate: ({ candidateType, protocol, rttMs }) => {
+  onStatsUpdate: ({ candidateType, protocol, rttMs, mbps, openLanes }) => {
     const labelMap = {
       host: 'LAN trực tiếp (host)',
       srflx: 'NAT Traversal (srflx)',
@@ -131,22 +208,79 @@ const rtc = new PeerDropWebRTC({
     };
     const pathName = labelMap[candidateType] || candidateType;
     const rttText = rttMs !== null ? ` · ${rttMs}ms` : '';
-    $('transportStatsPill').textContent = `${pathName} · ${String(protocol).toUpperCase()}${rttText}`;
+    const lanesText = openLanes ? ` · ${openLanes} Lanes` : '';
+    $('transportStatsPill').textContent = `${pathName} · ${String(protocol).toUpperCase()}${rttText}${lanesText}`;
+    if (mbps > 0.05) {
+      pushThroughputSample((mbps * 1_000_000) / 8);
+    }
   },
   onVerificationCode: (code) => {
     $('sasCodeValue').textContent = code;
   },
-  onFileChannelOpen: (ch) => {
-    transferManager.setChannel(ch);
+  onFileChannelsOpen: (channels) => {
+    transferManager.setChannels(channels);
     setP2pStatus('connected', 'Đã kết nối P2P trực tiếp');
-    showToast('Kênh truyền file P2P đã sẵn sàng!');
+    showToast('Kênh truyền 4-Lane P2P đã sẵn sàng!');
   },
   onFileMessage: (data) => transferManager.handleMessage(data),
   onChatChannelOpen: (ch) => {
     chatManager.setChannel(ch);
+    // Nếu vừa mở app từ Web Share Target trên điện thoại, tự điền sẵn vào Quick Text
+    if (pendingSharedText) {
+      $('quickTextInput').value = pendingSharedText;
+      pendingSharedText = '';
+    }
   },
   onChatMessage: (raw) => chatManager.handleMessage(raw),
 });
+
+// ==================== NEARBY RADAR RENDERER ====================
+function renderNearbyPeers(peers) {
+  const list = $('nearbyPeersList');
+  const hint = $('nearbyHintText');
+  list.textContent = '';
+
+  if (!peers || peers.length === 0) {
+    hint.textContent =
+      'Chưa phát hiện thiết bị khác mở PeerDrop trên cùng mạng Wi-Fi. Bạn vẫn có thể dùng mã 6 ký tự hoặc QR.';
+    return;
+  }
+
+  hint.textContent = `Tìm thấy ${peers.length} thiết bị cùng mạng — chạm để kết nối P2P ngay lập tức:`;
+  for (const p of peers) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'nearby-peer-btn';
+
+    const icon = document.createElement('span');
+    icon.innerHTML =
+      p.deviceType === 'mobile'
+        ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M12 18h.01"/></svg>'
+        : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
+
+    const name = document.createElement('span');
+    name.textContent = p.name;
+
+    const action = document.createElement('span');
+    action.style.fontSize = '11px';
+    action.style.color = 'var(--cyan)';
+    action.textContent = 'Kết nối →';
+
+    btn.append(icon, name, action);
+    btn.addEventListener('click', () => {
+      if (ws && ws.readyState === 1) {
+        ws.send(
+          JSON.stringify({
+            type: 'nearby_connect',
+            targetPeerId: p.peerId,
+            name: getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính'),
+          })
+        );
+      }
+    });
+    list.appendChild(btn);
+  }
+}
 
 // ==================== SIGNALING WEBSOCKET ====================
 function connectSignaling() {
@@ -156,8 +290,17 @@ function connectSignaling() {
 
   ws.onopen = () => {
     setSignalStatus('ok', 'Signaling sẵn sàng');
-    // Tự động tham gia phòng nếu mở từ link chia sẻ (?room=XXXXXX)
+    sendPresenceUpdate();
+
     const params = new URLSearchParams(location.search);
+    // Hỗ trợ PWA Web Share Target trên Android
+    const sUrl = params.get('shared_url') || '';
+    const sText = params.get('shared_text') || '';
+    const sTitle = params.get('shared_title') || '';
+    if (sUrl || sText || sTitle) {
+      pendingSharedText = [sTitle, sText, sUrl].filter(Boolean).join(' — ');
+    }
+
     const sharedRoom = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
     if (sharedRoom.length === 6 && !activeRoomCode) {
       $('joinCodeInput').value = sharedRoom;
@@ -168,7 +311,7 @@ function connectSignaling() {
 
   ws.onclose = () => {
     setSignalStatus('error', 'Mất Signaling — đang thử lại...');
-    wsReconnectTimer = setTimeout(connectSignaling, 2500);
+    wsReconnectTimer = setTimeout(connectSignaling, 2000);
   };
 
   ws.onmessage = async (ev) => {
@@ -181,6 +324,11 @@ function connectSignaling() {
 
     if (msg.type === 'error') {
       showToast(msg.message);
+      return;
+    }
+
+    if (msg.type === 'nearby_peers') {
+      renderNearbyPeers(msg.peers);
       return;
     }
 
@@ -203,7 +351,6 @@ function connectSignaling() {
       manualModeActive = false;
       clearInterval(roomCountdownTimer);
       showConnectedWorkspace(msg.peerName);
-      // Host bắt đầu bắt tay WebRTC: tạo DataChannels + SDP Offer
       await rtc.start(true);
       return;
     }
@@ -212,7 +359,6 @@ function connectSignaling() {
       manualModeActive = false;
       activeRoomCode = msg.code;
       showConnectedWorkspace(msg.peerName);
-      // Guest chuẩn bị PeerConnection chờ SDP Offer từ Host
       await rtc.start(false);
       return;
     }
@@ -224,9 +370,7 @@ function connectSignaling() {
 
     if (msg.type === 'room_expired') {
       showToast(msg.message || 'Mã phòng đã hết hạn.');
-      if (!$('connectedScreen').classList.contains('hidden')) {
-        // Nếu đã kết nối P2P rồi thì không cần ngắt P2P vì phòng signaling chỉ dùng để bắt tay!
-      } else {
+      if ($('connectedScreen').classList.contains('hidden')) {
         showPairingScreen();
       }
       return;
@@ -256,10 +400,6 @@ function startRoomCountdown() {
   };
   update();
   roomCountdownTimer = setInterval(update, 1000);
-}
-
-function getDeviceName(fallback) {
-  return $('deviceNameInput').value.trim() || fallback;
 }
 
 function joinRoomWithCode(rawCode) {
@@ -401,7 +541,6 @@ function renderTransferItem(tx) {
 
   row.textContent = '';
 
-  // Header
   const head = document.createElement('div');
   head.className = 'transfer-head';
 
@@ -416,7 +555,6 @@ function renderTransferItem(tx) {
 
   head.append(nameEl, pctEl);
 
-  // Progress bar
   const track = document.createElement('div');
   track.className = 'progress-track';
   const fill = document.createElement('div');
@@ -424,7 +562,6 @@ function renderTransferItem(tx) {
   fill.style.width = `${tx.pct}%`;
   track.appendChild(fill);
 
-  // Meta + Controls
   const meta = document.createElement('div');
   meta.className = 'transfer-meta';
 
@@ -488,7 +625,7 @@ function renderTransferItem(tx) {
   if (tx.status === 'done' && tx.downloadUrl) {
     const dlLink = document.createElement('a');
     dlLink.href = tx.downloadUrl;
-    dlLink.download = tx.name;
+    dlLink.download = tx.baseName || tx.name;
     dlLink.className = 'btn btn-accent btn-sm';
     dlLink.style.textDecoration = 'none';
     dlLink.textContent = 'Tải lại';
@@ -497,11 +634,23 @@ function renderTransferItem(tx) {
 
   meta.append(infoSpan, actions);
   row.append(head, track, meta);
+
+  // Xem trước trực tiếp ảnh/video nhẹ vừa nhận xong
+  if (
+    tx.status === 'done' &&
+    tx.downloadUrl &&
+    tx.size < 40 * 1024 * 1024 &&
+    (tx.mime.startsWith('image/') || tx.mime.startsWith('video/'))
+  ) {
+    const media = document.createElement(tx.mime.startsWith('image/') ? 'img' : 'video');
+    media.src = tx.downloadUrl;
+    media.className = 'media-preview';
+    if (tx.mime.startsWith('video/')) media.controls = true;
+    else media.alt = tx.name;
+    row.appendChild(media);
+  }
 }
 
-/**
- * Render tin nhắn chat an toàn XSS (sử dụng textContent và tách URL hợp lệ thành thẻ <a>)
- */
 function appendSafeTextWithLinks(container, text) {
   const urlRegex = /(https?:\/\/[^\s<>"']+)/g;
   let lastIdx = 0;
@@ -560,13 +709,15 @@ function prependQuickTextItem(item) {
 
 // ==================== EVENT BINDINGS ====================
 function bindEvents() {
-  // Mode tabs
+  $('deviceNameInput').addEventListener('change', sendPresenceUpdate);
+
   $('tabSignalingMode').addEventListener('click', () => {
     $('tabSignalingMode').classList.add('active');
     $('tabSignalingMode').setAttribute('aria-selected', 'true');
     $('tabManualMode').classList.remove('active');
     $('tabManualMode').setAttribute('aria-selected', 'false');
     $('signalingPanel').classList.remove('hidden');
+    $('nearbyRadarSection').classList.remove('hidden');
     $('manualPanel').classList.add('hidden');
   });
 
@@ -577,9 +728,9 @@ function bindEvents() {
     $('tabSignalingMode').setAttribute('aria-selected', 'false');
     $('manualPanel').classList.remove('hidden');
     $('signalingPanel').classList.add('hidden');
+    $('nearbyRadarSection').classList.add('hidden');
   });
 
-  // Signaling room actions
   $('createRoomBtn').addEventListener('click', () => {
     if (!ws || ws.readyState !== 1) {
       showToast('Signaling chưa kết nối.');
@@ -616,7 +767,6 @@ function bindEvents() {
   $('scanQrBtn').addEventListener('click', () => openQrScanner(handleScannedPairingText));
   $('closeQrModalBtn').addEventListener('click', closeQrScanner);
 
-  // Manual serverless actions
   $('manualCreateOfferBtn').addEventListener('click', handleManualCreateOffer);
   $('manualAcceptOfferBtn').addEventListener('click', handleManualAcceptOffer);
   $('manualApplyAnswerBtn').addEventListener('click', handleManualApplyAnswer);
@@ -648,7 +798,6 @@ function bindEvents() {
     })
   );
 
-  // Connected workspace actions
   $('disconnectBtn').addEventListener('click', () => {
     if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'leave_room' }));
     rtc.close(true);
@@ -669,9 +818,11 @@ function bindEvents() {
     } catch {}
   });
 
-  // Dropzone & multi-file picker
+  // Dropzone & multi-file / folder pickers
   const dz = $('fileDropzone');
   const picker = $('filePickerInput');
+  const folderPicker = $('folderPickerInput');
+
   dz.addEventListener('click', () => picker.click());
   dz.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
@@ -684,13 +835,24 @@ function bindEvents() {
     dz.classList.add('dragover');
   });
   dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
-  dz.addEventListener('drop', (e) => {
+  dz.addEventListener('drop', async (e) => {
     e.preventDefault();
     dz.classList.remove('dragover');
-    transferManager.enqueueFiles(e.dataTransfer.files);
+    const items = await extractFilesFromDataTransfer(e.dataTransfer);
+    transferManager.enqueueFiles(items);
   });
   picker.addEventListener('change', (e) => {
     transferManager.enqueueFiles(e.target.files);
+    e.target.value = '';
+  });
+
+  $('pickFolderSendBtn').addEventListener('click', () => folderPicker.click());
+  folderPicker.addEventListener('change', (e) => {
+    const files = Array.from(e.target.files || []).map((f) => ({
+      file: f,
+      displayName: f.webkitRelativePath || f.name,
+    }));
+    transferManager.enqueueFiles(files);
     e.target.value = '';
   });
 
@@ -720,7 +882,6 @@ function bindEvents() {
     }
   });
 
-  // Realtime chat form
   $('chatForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const inp = $('chatInput');
@@ -728,9 +889,26 @@ function bindEvents() {
       inp.value = '';
     }
   });
+
+  // Mobile bottom navigation
+  document.querySelectorAll('[data-mob-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.getAttribute('data-mob-tab');
+      document.querySelectorAll('[data-mob-tab]').forEach((b) => b.classList.remove('active'));
+      btn.classList.add('active');
+      if (target === 'files') {
+        $('wsFilePanel').scrollIntoView({ behavior: 'smooth' });
+      } else if (target === 'chat') {
+        $('wsChatPanel').scrollIntoView({ behavior: 'smooth' });
+      } else {
+        $('wsQuickPanel').scrollIntoView({ behavior: 'smooth' });
+      }
+    });
+  });
 }
 
 initTheme();
 initPWA();
 bindEvents();
+drawSparkline();
 connectSignaling();

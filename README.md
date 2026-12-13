@@ -2,6 +2,15 @@
 
 **PeerDrop** là ứng dụng web P2P tối giản cho phép truyền nhiều file dung lượng lớn (≥ 1GB), chat realtime và gửi nhanh text/link/clipboard trực tiếp giữa 2 thiết bị (Máy tính ↔ Điện thoại hoặc Máy tính ↔ Máy tính) thông qua **WebRTC (`RTCPeerConnection` + `RTCDataChannel`)**.
 
+- **Truyền file hiệu năng cao (4-Lane Parallel WebRTC)**:
+  - Chia luồng song song qua **4 `RTCDataChannel` (`peerdrop-files-0..3`)**, chọn lane có `bufferedAmount` thấp nhất để tối đa băng thông và chống nghẽn Head-of-Line.
+  - Đọc trước theo khối **1 MB (Slab Read-Ahead)** rồi cắt mảnh **16 KB**, giảm 64 lần overhead `File.slice()`.
+  - Tách việc tính **SHA-256** sang **Web Worker** (`client/js/hash.worker.js`), giữ UI mượt 60–120fps ngay cả khi gửi file ≥ 1GB.
+  - Giữ màn hình không ngủ (**Wake Lock API**) trong lúc truyền trên điện thoại.
+- **Radar thiết bị cùng mạng Wi-Fi (1-Click Nearby Pairing)**: Tự động phát hiện thiết bị đang mở PeerDrop trong cùng dải mạng/IP (băm ẩn danh SHA-256 trên server, không lộ IP) để ghép đôi 1 chạm không cần nhập mã.
+- **Giảm độ trễ Signaling**: Bật `TCP_NODELAY` trên socket WebSocket, tắt nén deflate cho gói nhỏ, `iceCandidatePoolSize: 6` và heartbeat 20s.
+- **Cài như App trên điện thoại (PWA + Share Target)**: Đầy đủ icon PNG (`192x192`, `512x512`, `apple-touch-icon`), hướng dẫn cài cho iPhone Safari, và hỗ trợ **Android Web Share Target** để bấm *Chia sẻ → PeerDrop* từ bất kỳ ứng dụng nào.
+
 > **Nguyên tắc Zero-Data Relay**: Máy chủ Node.js (`Express` + `ws`) chỉ làm nhiệm vụ Signaling (trao đổi SDP Offer/Answer và ICE candidate để 2 thiết bị tìm thấy nhau). Toàn bộ dữ liệu file và tin nhắn đi **trực tiếp P2P** được mã hóa DTLS, không đi qua và không lưu trên server.
 
 ---

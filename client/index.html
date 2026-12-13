@@ -3,14 +3,18 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>PeerDrop — Truyền File & Chat P2P Trực Tiếp</title>
+    <title>PeerDrop Pro — Truyền File &amp; Chat P2P Trực Tiếp</title>
     <meta
       name="description"
-      content="Truyền file dung lượng lớn (>=1GB), chat realtime và gửi link nhanh P2P trực tiếp giữa 2 thiết bị qua WebRTC. Dữ liệu không đi qua server."
+      content="Truyền file dung lượng lớn (>=1GB) tốc độ cao qua 4 kênh WebRTC song song, radar LAN tự động, chat realtime và cài đặt như App điện thoại."
     />
-    <meta name="theme-color" content="#0b0f17" />
+    <meta name="theme-color" content="#0b1020" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="PeerDrop" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -21,14 +25,22 @@
     <link rel="stylesheet" href="/css/style.css" />
   </head>
   <body>
+    <div class="aurora-backdrop" aria-hidden="true">
+      <div class="aurora-orb aurora-orb-1"></div>
+      <div class="aurora-orb aurora-orb-2"></div>
+    </div>
+
     <div class="app-shell">
       <!-- Top Bar -->
       <header class="topbar">
         <div class="brand">
           <img src="/icon.svg" alt="PeerDrop" class="brand-logo" />
           <div>
-            <h1 class="brand-title">PeerDrop</h1>
-            <p class="brand-sub">P2P WebRTC trực tiếp · Dữ liệu không qua server</p>
+            <h1 class="brand-title">
+              <span>PeerDrop</span>
+              <span class="pro-chip mono">4-LANE P2P</span>
+            </h1>
+            <p class="brand-sub">WebRTC trực tiếp · Streaming ≥1GB · Dữ liệu không qua server</p>
           </div>
         </div>
 
@@ -38,11 +50,11 @@
             <span id="signalText">Đang kết nối Signaling...</span>
           </div>
 
-          <button type="button" class="btn btn-outline btn-sm hidden" id="installPwaBtn">
+          <button type="button" class="btn btn-outline btn-sm" id="installPwaBtn">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/>
             </svg>
-            <span>Cài App</span>
+            <span id="installPwaLabel">Cài App điện thoại</span>
           </button>
 
           <button type="button" class="btn btn-outline btn-sm" id="themeToggleBtn" aria-label="Đổi giao diện sáng/tối">
@@ -54,30 +66,50 @@
         </div>
       </header>
 
-      <!-- SCREEN 1: PAIRING (CREATE / JOIN / SERVERLESS MANUAL) -->
+      <!-- SCREEN 1: PAIRING (NEARBY RADAR + 6-CHAR ROOM + SERVERLESS MANUAL) -->
       <main id="pairingScreen">
         <div style="display: grid; gap: 16px;">
           <div class="row-gap" style="justify-content: space-between;">
             <div class="tabs" role="tablist" aria-label="Chế độ ghép đôi">
               <button type="button" class="tab-btn active" role="tab" aria-selected="true" id="tabSignalingMode">
-                Phòng 6 ký tự / QR
+                Phòng 6 ký tự / QR &amp; Radar
               </button>
               <button type="button" class="tab-btn" role="tab" aria-selected="false" id="tabManualMode">
                 Không cần Server (Thủ công)
               </button>
             </div>
 
-            <div style="width: 240px; max-width: 100%;">
-              <label for="deviceNameInput" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;">Tên thiết bị của bạn</label>
+            <div style="width: 250px; max-width: 100%;">
+              <label for="deviceNameInput" style="position:absolute;width:1px;height:1px;overflow:hidden;">Tên thiết bị của bạn</label>
               <input
                 id="deviceNameInput"
                 type="text"
                 maxlength="40"
                 class="input"
-                placeholder="Tên thiết bị (ví dụ: Laptop Kiên)"
+                placeholder="Tên thiết bị (VD: iPhone / Laptop)"
               />
             </div>
           </div>
+
+          <!-- Nearby Wi-Fi / LAN Radar -->
+          <section class="card radar-card" id="nearbyRadarSection" aria-label="Thiết bị gần đây cùng mạng">
+            <div class="radar-head">
+              <div class="radar-pulse-wrap">
+                <div class="radar-ring" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2">
+                    <path d="M5 12.55a11 11 0 0114.08 0M1.42 9a16 16 0 0121.16 0M8.53 16.11a6 6 0 016.95 0M12 20h.01"/>
+                  </svg>
+                </div>
+                <div>
+                  <h2 class="card-title" style="margin:0;">Radar thiết bị cùng mạng Wi-Fi</h2>
+                  <p style="margin:0;font-size:12px;color:var(--text-muted);" id="nearbyHintText">
+                    Đang dò các thiết bị mở PeerDrop trên cùng mạng nội bộ để kết nối 1 chạm...
+                  </p>
+                </div>
+              </div>
+            </div>
+            <div id="nearbyPeersList" class="nearby-list"></div>
+          </section>
 
           <!-- Signaling Mode -->
           <section id="signalingPanel" class="grid-2" aria-label="Tạo hoặc vào phòng P2P">
@@ -212,10 +244,10 @@
         </div>
       </main>
 
-      <!-- SCREEN 2: CONNECTED P2P WORKSPACE (FILE TRANSFER + CHAT + CLIPBOARD) -->
+      <!-- SCREEN 2: CONNECTED P2P WORKSPACE -->
       <section id="connectedScreen" class="hidden" aria-label="Không gian truyền file và chat P2P">
         <div style="display:grid;gap:16px;">
-          <!-- Session & Security Status Bar -->
+          <!-- Session & Telemetry Bar -->
           <div class="session-bar">
             <div class="row-gap">
               <div class="pill" id="p2pStatusPill" role="status" aria-live="polite">
@@ -225,6 +257,11 @@
 
               <div class="pill mono" id="transportStatsPill" title="Loại đường truyền lấy từ RTCPeerConnection.getStats()">
                 <span>Đường truyền: --</span>
+              </div>
+
+              <div class="sparkline-pill mono" title="Biểu đồ băng thông truyền file realtime">
+                <canvas id="throughputSparkline" width="76" height="20" aria-hidden="true"></canvas>
+                <span id="liveSpeedLabel">0.0 MB/s</span>
               </div>
 
               <div class="sas-badge mono" id="sasCodeBadge" title="Đối chiếu 4 chữ số này trên cả 2 thiết bị để xác nhận kết nối DTLS an toàn, không có kẻ xen giữa">
@@ -252,34 +289,38 @@
           <!-- Workspace Grid -->
           <div class="workspace-grid">
             <!-- Left: File Transfer -->
-            <div class="card">
-              <div class="row-gap" style="justify-content:space-between;margin-bottom:8px;">
+            <div class="card" id="wsFilePanel">
+              <div class="row-gap" style="justify-content:space-between;margin-bottom:10px;">
                 <div>
-                  <h2 class="card-title">Truyền File P2P (Chunk 16KB · SHA-256)</h2>
+                  <h2 class="card-title">Truyền File 4-Lane (16KB · Worker SHA-256)</h2>
                   <p class="card-desc" style="margin-bottom:0;">
-                    Kết nối với <strong id="remotePeerName">Thiết bị đối tác</strong> · Hỗ trợ nhiều file cùng lúc &amp; file ≥ 1GB.
+                    Kết nối với <strong id="remotePeerName">Thiết bị đối tác</strong> · Hỗ trợ nhiều file, kéo cả thư mục &amp; file ≥ 1GB.
                   </p>
                 </div>
+                <button type="button" class="btn btn-outline btn-sm" id="pickFolderSendBtn">
+                  <span>Chọn thư mục</span>
+                </button>
               </div>
 
               <div class="dropzone" id="fileDropzone" tabindex="0" role="button" aria-label="Kéo thả hoặc bấm để chọn nhiều file">
-                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2" style="margin-bottom:8px;" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--cyan)" stroke-width="2" style="margin-bottom:8px;" aria-hidden="true">
                   <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"/>
                 </svg>
-                <div style="font-weight:600;margin-bottom:4px;">Kéo thả nhiều file vào đây hoặc bấm để chọn</div>
+                <div style="font-weight:600;margin-bottom:4px;">Kéo thả nhiều file / thư mục vào đây hoặc bấm để chọn</div>
                 <div style="font-size:12px;color:var(--text-muted);">
-                  Dữ liệu truyền trực tiếp mã hóa DTLS giữa 2 máy, kiểm tra toàn vẹn bằng SHA-256
+                  4 kênh DataChannel song song mã hóa DTLS, đọc trước 1MB &amp; băm SHA-256 trên Web Worker
                 </div>
                 <input id="filePickerInput" type="file" multiple class="hidden" />
+                <input id="folderPickerInput" type="file" webkitdirectory directory multiple class="hidden" />
               </div>
 
               <div id="transferList" class="transfer-list"></div>
             </div>
 
-            <!-- Right: Quick Text / Clipboard + Realtime Chat -->
-            <div style="display:grid;gap:16px;">
+            <!-- Right: Quick Text + Realtime Chat -->
+            <div style="display:grid;gap:16px;" id="wsRightCol">
               <!-- Quick Text / Link / Clipboard -->
-              <div class="card">
+              <div class="card" id="wsQuickPanel">
                 <h2 class="card-title">Gửi nhanh Text / Link / Clipboard</h2>
                 <p class="card-desc">Gửi tức thì đường link hoặc đoạn văn bản sang thiết bị kia để sao chép 1 chạm.</p>
 
@@ -294,8 +335,8 @@
                 <div id="quickTextList" class="quick-list"></div>
               </div>
 
-              <!-- Realtime Chat (separate DataChannel) -->
-              <div class="card">
+              <!-- Realtime Chat -->
+              <div class="card" id="wsChatPanel">
                 <h2 class="card-title">Chat Realtime (DataChannel riêng)</h2>
                 <p class="card-desc">Trao đổi trực tiếp P2P, không lưu trữ trên máy chủ.</p>
 
@@ -304,7 +345,7 @@
                 </div>
 
                 <form id="chatForm" class="input-row" style="margin-top:10px;">
-                  <label for="chatInput" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;">Nội dung tin nhắn</label>
+                  <label for="chatInput" style="position:absolute;width:1px;height:1px;overflow:hidden;">Nội dung tin nhắn</label>
                   <input id="chatInput" type="text" class="input" placeholder="Nhập tin nhắn P2P..." autocomplete="off" />
                   <button type="submit" class="btn">Gửi</button>
                 </form>
@@ -312,6 +353,13 @@
             </div>
           </div>
         </div>
+
+        <!-- Mobile Bottom Nav -->
+        <nav class="mobile-nav" aria-label="Chuyển mục nhanh trên điện thoại">
+          <button type="button" class="mobile-nav-btn active" data-mob-tab="files">Truyền File</button>
+          <button type="button" class="mobile-nav-btn" data-mob-tab="chat">Chat P2P</button>
+          <button type="button" class="mobile-nav-btn" data-mob-tab="quick">Gửi nhanh</button>
+        </nav>
       </section>
     </div>
 
@@ -326,6 +374,27 @@
         <p style="margin:0;font-size:12px;color:var(--text-muted);">
           Đưa camera hướng vào mã QR trên thiết bị còn lại (yêu cầu HTTPS hoặc localhost).
         </p>
+      </div>
+    </div>
+
+    <!-- iOS / Mobile PWA Install Guide Modal -->
+    <div id="pwaHelpModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pwaHelpTitle">
+      <div class="modal-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <h3 id="pwaHelpTitle" style="margin:0;font-size:15px;">Cài PeerDrop như App trên điện thoại</h3>
+          <button type="button" class="btn btn-outline btn-sm" id="closePwaHelpBtn">Đóng</button>
+        </div>
+        <div style="font-size:13px;display:grid;gap:10px;color:var(--text-muted);">
+          <div>
+            <strong style="color:var(--text);">Trên iPhone / iPad (Safari):</strong><br />
+            1. Bấm nút <strong>Chia sẻ (Share)</strong> ở thanh dưới Safari.<br />
+            2. Chọn <strong>Thêm vào Màn hình chính (Add to Home Screen)</strong> → <strong>Thêm</strong>.
+          </div>
+          <div>
+            <strong style="color:var(--text);">Trên Android (Chrome / Edge):</strong><br />
+            Mở menu <strong>⋮</strong> góc phải → chọn <strong>Cài đặt ứng dụng (Install app)</strong>. Sau khi cài, bạn có thể bấm <em>Chia sẻ → PeerDrop</em> từ bất kỳ app nào!
+          </div>
+        </div>
       </div>
     </div>
 

@@ -28,33 +28,142 @@ function sanitizeFilename(name) {
 }
 
 /**
- * Quản lý truyền nhiều file qua RTCDataChannel (chunk 16KB + backpressure + SHA-256 + streaming disk).
+ * Helper đọc đệ quy danh sách file khi kéo thả cả thư mục (webkitGetAsEntry)
  */
-export class FileTransferManager {
-  constructor({ onTransferUpdate, onToast }) {
-    this.onTransferUpdate = onTransferUpdate;
-    this.onToast = onToast;
-    /** @type {RTCDataChannel | null} */
-    this.channel = null;
+export async function extractFilesFromDataTransfer(dataTransfer) {
+  const items = Array.from(dataTransfer?.items || []);
+  const entries = items
+    .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
+    .filter(Boolean);
 
-    this.sendQueue = [];
-    this.isSending = false;
-    /** @type {Map<string, any>} */
-    this.transfers = new Map();
-
-    // DirectoryHandle (File System Access API) để ghi luồng thẳng ra ổ đĩa với file >= 1GB
-    /** @type {FileSystemDirectoryHandle | null} */
-    this.saveDirHandle = null;
-
-    // Trạng thái file đang nhận hiện tại (tuần tự trên ordered DataChannel)
-    this.currentIncomingId = null;
-    this.incomingWriteChain = Promise.resolve();
+  if (!entries.length) {
+    return Array.from(dataTransfer?.files || []);
   }
 
-  setChannel(channel) {
-    this.channel = channel;
-    if (channel) {
-      channel.bufferedAmountLowThreshold = TRANSFER_CONFIG.BUFFERED_LOW_THRESHOLD;
+  const collected = [];
+  async function walk(entry, prefix = '') {
+    if (entry.isFile) {
+      const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+      // Giữ tên tương đối an toàn (hoặc tên gốc)
+      collected.push({ file, displayName: prefix ? `${prefix}/${file.name}` : file.name });
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      while (true) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch.length) break;
+        for (const child of batch) {
+          await walk(child, prefix ? `${prefix}/${entry.name}` : entry.name);
+        }
+      }
+    }
+  }
+
+  for (const entry of entries) {
+    await walk(entry, '');
+  }
+  return collected;
+}
+
+/**
+ * Giao diện thống nhất cho SHA-256 chạy nền trên Web Worker (fallback main-thread nếu cần)
+ */
+class WorkerHashBridge {
+  constructor() {
+    this.worker = null;
+    this.pending = new Map();
+    this.fallback = new Map();
+    try {
+      this.worker = new Worker('/js/hash.worker.js', { type: 'module' });
+      this.worker.onmessage = (ev) => {
+        const { cmd, id, hex } = ev.data || {};
+        if (cmd === 'digest_result' && this.pending.has(id)) {
+          const resolve = this.pending.get(id);
+          this.pending.delete(id);
+          resolve(hex);
+        }
+      };
+      this.worker.onerror = () => {
+        this.worker = null;
+      };
+    } catch {
+      this.worker = null;
+    }
+  }
+
+  init(id) {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'init', id });
+    } else {
+      this.fallback.set(id, new Sha256Stream());
+    }
+  }
+
+  update(id, uint8OrBuffer) {
+    if (this.worker) {
+      // Tạo bản copy nhẹ để postMessage không làm mất quyền đọc buffer đang gửi qua WebRTC
+      const copy = new Uint8Array(uint8OrBuffer);
+      this.worker.postMessage({ cmd: 'update', id, data: copy }, [copy.buffer]);
+    } else {
+      const s = this.fallback.get(id);
+      if (s) s.update(uint8OrBuffer);
+    }
+  }
+
+  async digest(id) {
+    if (this.worker) {
+      return await new Promise((resolve) => {
+        this.pending.set(id, resolve);
+        this.worker.postMessage({ cmd: 'digest', id });
+      });
+    }
+    const s = this.fallback.get(id);
+    this.fallback.delete(id);
+    return s ? s.hex() : '';
+  }
+
+  dispose(id) {
+    if (this.worker) {
+      this.worker.postMessage({ cmd: 'dispose', id });
+    }
+    this.pending.delete(id);
+    this.fallback.delete(id);
+  }
+}
+
+/**
+ * Engine truyền file hiệu năng cao:
+ * - Cắt mảnh 16KB từ khối đọc trước 1MB (giảm 64x syscall đọc đĩa)
+ * - Phân tải song song lên 4 RTCDataChannel (chọn lane có bufferedAmount thấp nhất)
+ * - Điều tiết backpressure không ngắt quãng với bufferedAmountLowThreshold
+ * - Tính SHA-256 trên Web Worker tách biệt
+ * - Sắp xếp lại mảnh theo chunkIndex & ghi thẳng ra đĩa qua File System Access API
+ */
+export class FileTransferManager {
+  constructor({ onTransferUpdate, onThroughputSample, onToast }) {
+    this.onTransferUpdate = onTransferUpdate;
+    this.onThroughputSample = onThroughputSample || (() => {});
+    this.onToast = onToast;
+
+    /** @type {(RTCDataChannel | null)[]} */
+    this.channels = [];
+    this.hashBridge = new WorkerHashBridge();
+    this.sendQueue = [];
+    this.isSending = false;
+    this.nextFileSeq = 1;
+    /** @type {Map<string, any>} */
+    this.transfers = new Map();
+    /** @type {Map<number, any>} */
+    this.seqToTransfer = new Map();
+
+    /** @type {FileSystemDirectoryHandle | null} */
+    this.saveDirHandle = null;
+    this.wakeLock = null;
+  }
+
+  setChannels(channels) {
+    this.channels = (channels || []).filter(Boolean);
+    for (const ch of this.channels) {
+      ch.bufferedAmountLowThreshold = TRANSFER_CONFIG.BUFFERED_LOW_THRESHOLD;
     }
   }
 
@@ -63,12 +172,17 @@ export class FileTransferManager {
   }
 
   isReady() {
-    return Boolean(this.channel && this.channel.readyState === 'open');
+    return Boolean(this.channels[0] && this.channels[0].readyState === 'open');
+  }
+
+  _getOpenFileLanes() {
+    const open = this.channels.filter((ch) => ch && ch.readyState === 'open');
+    return open.length > 0 ? open : [];
   }
 
   _sendControl(obj) {
     if (this.isReady()) {
-      this.channel.send(JSON.stringify(obj));
+      this.channels[0].send(JSON.stringify(obj));
     }
   }
 
@@ -76,28 +190,57 @@ export class FileTransferManager {
     this.onTransferUpdate({ ...transfer });
   }
 
-  enqueueFiles(fileList) {
+  async _acquireWakeLock() {
+    if (this.wakeLock || !navigator.wakeLock?.request) return;
+    try {
+      this.wakeLock = await navigator.wakeLock.request('screen');
+      this.wakeLock.addEventListener('release', () => {
+        this.wakeLock = null;
+      });
+    } catch {
+      // Ignore wake lock denial
+    }
+  }
+
+  _releaseWakeLockIfIdle() {
+    const anyActive = Array.from(this.transfers.values()).some(
+      (t) => t.status === 'active' || t.status === 'queued'
+    );
+    if (!anyActive && this.wakeLock) {
+      this.wakeLock.release().catch(() => {});
+      this.wakeLock = null;
+    }
+  }
+
+  /**
+   * Nhận FileList hoặc mảng { file, displayName }
+   */
+  enqueueFiles(inputList) {
     if (!this.isReady()) {
       this.onToast('Kênh P2P chưa sẵn sàng để gửi file.');
       return;
     }
-    const files = Array.from(fileList || []);
-    if (!files.length) return;
+    const rawItems = Array.from(inputList || []);
+    if (!rawItems.length) return;
 
-    for (const file of files) {
+    for (const entry of rawItems) {
+      const file = entry.file || entry;
+      const displayName = entry.displayName || file.name;
       const id = `tx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const fileSeq = this.nextFileSeq++;
       const item = {
         id,
+        fileSeq,
         direction: 'send',
         file,
-        name: file.name,
+        name: displayName,
         size: file.size,
         mime: file.type || 'application/octet-stream',
         transferred: 0,
         pct: 0,
         speedBps: 0,
         etaSec: null,
-        status: 'queued', // queued | active | paused | done | cancelled | error
+        status: 'queued',
         paused: false,
         cancelled: false,
         sha256: null,
@@ -146,15 +289,15 @@ export class FileTransferManager {
       t.resumeWaiter = null;
     }
     this._sendControl({ kind: 'file_cancel', id });
+    this.hashBridge.dispose(id);
     if (t.writable) {
       t.writable.abort().catch(() => {});
       t.writable = null;
     }
+    t.pendingChunks?.clear();
     t.chunks = null;
-    if (this.currentIncomingId === id) {
-      this.currentIncomingId = null;
-    }
     this._emit(t);
+    this._releaseWakeLockIfIdle();
   }
 
   async _waitIfPaused(t) {
@@ -165,35 +308,53 @@ export class FileTransferManager {
   }
 
   /**
-   * Đợi xả bộ đệm WebRTC khi bufferedAmount vượt ngưỡng MAX_BUFFERED_AMOUNT (1MB)
+   * Chọn lane WebRTC ít tắc nghẽn nhất trong 4 lane; chỉ chờ khi TẤT CẢ các lane đều đầy.
    */
-  async _sendBinaryWithBackpressure(buf) {
-    if (!this.isReady()) throw new Error('DataChannel đã đóng.');
-    const ch = this.channel;
-    if (ch.bufferedAmount > TRANSFER_CONFIG.MAX_BUFFERED_AMOUNT) {
+  async _pickLeastBufferedLaneAndSend(frameBytes) {
+    const lanes = this._getOpenFileLanes();
+    if (!lanes.length) throw new Error('DataChannel đã đóng.');
+
+    let best = lanes[0];
+    for (let i = 1; i < lanes.length; i++) {
+      if (lanes[i].bufferedAmount < best.bufferedAmount) {
+        best = lanes[i];
+      }
+    }
+
+    if (best.bufferedAmount > TRANSFER_CONFIG.MAX_BUFFERED_AMOUNT) {
       await new Promise((resolve) => {
         let done = false;
         const finish = () => {
           if (done) return;
           done = true;
-          ch.removeEventListener('bufferedamountlow', onLow);
-          ch.removeEventListener('close', onLow);
-          clearTimeout(fallbackTimer);
+          for (const l of lanes) {
+            l.removeEventListener('bufferedamountlow', finish);
+            l.removeEventListener('close', finish);
+          }
+          clearTimeout(timer);
           resolve();
         };
-        const onLow = () => finish();
-        const fallbackTimer = setTimeout(finish, 80);
-        ch.addEventListener('bufferedamountlow', onLow);
-        ch.addEventListener('close', onLow);
+        const timer = setTimeout(finish, 40);
+        for (const l of lanes) {
+          l.addEventListener('bufferedamountlow', finish);
+          l.addEventListener('close', finish);
+        }
       });
     }
-    if (!this.isReady()) throw new Error('DataChannel đã đóng.');
-    ch.send(buf);
+
+    const openNow = this._getOpenFileLanes();
+    if (!openNow.length) throw new Error('DataChannel đã đóng.');
+    let target = openNow[0];
+    for (let i = 1; i < openNow.length; i++) {
+      if (openNow[i].bufferedAmount < target.bufferedAmount) target = openNow[i];
+    }
+    target.send(frameBytes);
   }
 
   async _processQueue() {
     if (this.isSending || !this.sendQueue.length || !this.isReady()) return;
     this.isSending = true;
+    await this._acquireWakeLock();
 
     const item = this.sendQueue.shift();
     if (!item || item.cancelled) {
@@ -209,46 +370,82 @@ export class FileTransferManager {
       item.status = 'active';
       this._emit(item);
 
+      this.hashBridge.init(item.id);
+
       this._sendControl({
         kind: 'file_meta',
         id: item.id,
+        fileSeq: item.fileSeq,
         name: item.name,
         size: item.size,
         mime: item.mime,
       });
 
-      const hasher = new Sha256Stream();
       const chunkSize = TRANSFER_CONFIG.CHUNK_SIZE;
+      const slabSize = TRANSFER_CONFIG.SLAB_SIZE;
       let offset = 0;
+      let chunkIndex = 0;
       const startTs = performance.now();
       let lastUiTs = startTs;
+      let lastSampleBytes = 0;
+      let lastSampleTs = startTs;
 
       while (offset < item.size) {
         await this._waitIfPaused(item);
         if (item.cancelled || !this.isReady()) break;
 
-        const slice = item.file.slice(offset, offset + chunkSize);
-        const buf = await slice.arrayBuffer();
-        hasher.update(buf);
+        // Đọc cả khối 1MB vào RAM một lần duy nhất → cắt thành 64 chunk 16KB
+        const slabSlice = item.file.slice(offset, offset + slabSize);
+        const slabBuf = await slabSlice.arrayBuffer();
+        const slabBytes = new Uint8Array(slabBuf);
 
-        await this._sendBinaryWithBackpressure(buf);
-        offset += buf.byteLength;
-        item.transferred = offset;
+        // Băm SHA-256 nguyên khối 1MB trong Web Worker song song với luồng gửi WebRTC
+        this.hashBridge.update(item.id, slabBytes);
 
-        const now = performance.now();
-        if (now - lastUiTs >= 100 || offset >= item.size) {
-          lastUiTs = now;
-          const elapsed = Math.max(0.05, (now - startTs) / 1000);
-          const speedBps = offset / elapsed;
-          item.speedBps = speedBps;
-          item.pct = item.size > 0 ? Math.min(100, Math.round((offset / item.size) * 100)) : 100;
-          item.etaSec = speedBps > 0 ? (item.size - offset) / speedBps : null;
-          this._emit(item);
+        let slabPos = 0;
+        while (slabPos < slabBytes.length) {
+          await this._waitIfPaused(item);
+          if (item.cancelled || !this.isReady()) break;
+
+          const end = Math.min(slabPos + chunkSize, slabBytes.length);
+          const payload = slabBytes.subarray(slabPos, end);
+
+          // Đóng gói frame: [4B fileSeq][4B chunkIndex][payload <= 16KB]
+          const frame = new Uint8Array(8 + payload.length);
+          const view = new DataView(frame.buffer);
+          view.setUint32(0, item.fileSeq, false);
+          view.setUint32(4, chunkIndex, false);
+          frame.set(payload, 8);
+
+          await this._pickLeastBufferedLaneAndSend(frame);
+
+          chunkIndex += 1;
+          slabPos = end;
+          offset += payload.length;
+          item.transferred = offset;
+
+          const now = performance.now();
+          if (now - lastUiTs >= 100 || offset >= item.size) {
+            lastUiTs = now;
+            const elapsed = Math.max(0.05, (now - startTs) / 1000);
+            const speedBps = offset / elapsed;
+            item.speedBps = speedBps;
+            item.pct = item.size > 0 ? Math.min(100, Math.round((offset / item.size) * 100)) : 100;
+            item.etaSec = speedBps > 0 ? (item.size - offset) / speedBps : null;
+            this._emit(item);
+
+            const dt = (now - lastSampleTs) / 1000;
+            if (dt >= 0.25) {
+              this.onThroughputSample((offset - lastSampleBytes) / dt);
+              lastSampleBytes = offset;
+              lastSampleTs = now;
+            }
+          }
         }
       }
 
       if (!item.cancelled && this.isReady()) {
-        const digestHex = hasher.hex();
+        const digestHex = await this.hashBridge.digest(item.id);
         item.sha256 = digestHex;
         item.pct = 100;
         item.etaSec = 0;
@@ -256,6 +453,7 @@ export class FileTransferManager {
         this._sendControl({
           kind: 'file_done',
           id: item.id,
+          totalChunks: chunkIndex,
           sha256: digestHex,
         });
         this._emit(item);
@@ -273,12 +471,13 @@ export class FileTransferManager {
       }
     } finally {
       this.isSending = false;
+      this._releaseWakeLockIfIdle();
       void this._processQueue();
     }
   }
 
   /**
-   * Xử lý dữ liệu đến trên DataChannel file (JSON control hoặc ArrayBuffer chunk)
+   * Nhận message từ bất kỳ lane nào (JSON control trên lane 0, binary chunk trên lane 0..3)
    */
   handleMessage(data) {
     if (typeof data === 'string') {
@@ -292,22 +491,30 @@ export class FileTransferManager {
       return;
     }
 
-    if (data instanceof ArrayBuffer) {
-      const id = this.currentIncomingId;
-      if (!id) return;
-      this.incomingWriteChain = this.incomingWriteChain.then(() =>
-        this._appendIncomingChunk(id, data)
-      );
+    if (data instanceof ArrayBuffer && data.byteLength >= 8) {
+      const view = new DataView(data);
+      const fileSeq = view.getUint32(0, false);
+      const chunkIndex = view.getUint32(4, false);
+      const payload = new Uint8Array(data, 8);
+      const item = this.seqToTransfer.get(fileSeq);
+      if (!item || item.cancelled) return;
+
+      item.pendingChunks.set(chunkIndex, payload);
+      item.writeChain = item.writeChain.then(() => this._drainOrderedChunks(item));
     }
   }
 
   _handleControlMessage(msg) {
     if (msg.kind === 'file_meta') {
-      const safeName = sanitizeFilename(msg.name);
+      void this._acquireWakeLock();
+      const rawName = String(msg.name || 'peerdrop_file');
+      const baseName = sanitizeFilename(rawName.split('/').pop());
       const item = {
         id: msg.id,
+        fileSeq: Number(msg.fileSeq || 0),
         direction: 'receive',
-        name: safeName,
+        name: sanitizeFilename(rawName),
+        baseName,
         size: Number(msg.size || 0),
         mime: msg.mime || 'application/octet-stream',
         transferred: 0,
@@ -322,31 +529,37 @@ export class FileTransferManager {
         hashMatch: null,
         downloadUrl: null,
         storageMode: this.saveDirHandle ? 'fs-access' : 'blob',
-        hasher: new Sha256Stream(),
+        expectedChunkIndex: 0,
+        pendingChunks: new Map(),
+        writeChain: Promise.resolve(),
         chunks: this.saveDirHandle ? null : [],
         writable: null,
         startTs: performance.now(),
         lastUiTs: performance.now(),
+        lastSampleBytes: 0,
+        lastSampleTs: performance.now(),
       };
 
+      this.hashBridge.init(item.id);
       this.transfers.set(item.id, item);
-      this.currentIncomingId = item.id;
+      if (item.fileSeq) {
+        this.seqToTransfer.set(item.fileSeq, item);
+      }
 
       if (this.saveDirHandle) {
-        this.incomingWriteChain = this.incomingWriteChain.then(async () => {
+        item.writeChain = item.writeChain.then(async () => {
           try {
-            const fh = await this.saveDirHandle.getFileHandle(safeName, { create: true });
+            const fh = await this.saveDirHandle.getFileHandle(baseName, { create: true });
             item.writable = await fh.createWritable();
             item.storageMode = 'fs-access';
           } catch {
-            // Fallback sang Blob nếu người dùng thu hồi quyền hoặc trình duyệt từ chối
             item.storageMode = 'blob';
             item.chunks = [];
           }
         });
       } else if (item.size >= 512 * 1024 * 1024) {
         this.onToast(
-          `File "${safeName}" (${formatBytes(item.size)}) khá lớn. Hãy chọn thư mục lưu trực tiếp để tránh tràn RAM.`
+          `File "${baseName}" (${formatBytes(item.size)}) khá lớn. Hãy chọn thư mục lưu trực tiếp để tránh tràn RAM.`
         );
       }
 
@@ -357,7 +570,7 @@ export class FileTransferManager {
     if (msg.kind === 'file_done') {
       const item = this.transfers.get(msg.id);
       if (!item) return;
-      this.incomingWriteChain = this.incomingWriteChain.then(() =>
+      item.writeChain = item.writeChain.then(() =>
         this._finalizeIncomingFile(item, msg.sha256)
       );
       return;
@@ -401,48 +614,62 @@ export class FileTransferManager {
       if (item && item.status !== 'done' && item.status !== 'cancelled') {
         item.cancelled = true;
         item.status = 'cancelled';
+        this.hashBridge.dispose(item.id);
         if (item.writable) {
           item.writable.abort().catch(() => {});
           item.writable = null;
         }
+        item.pendingChunks?.clear();
         item.chunks = null;
-        if (this.currentIncomingId === msg.id) {
-          this.currentIncomingId = null;
-        }
         this._emit(item);
+        this._releaseWakeLockIfIdle();
       }
     }
   }
 
-  async _appendIncomingChunk(id, buf) {
-    const item = this.transfers.get(id);
-    if (!item || item.cancelled) return;
+  /**
+   * Ghi tuần tự các chunk đúng thứ tự `expectedChunkIndex` (gom từ 4 lane song song)
+   */
+  async _drainOrderedChunks(item) {
+    while (!item.cancelled && item.pendingChunks.has(item.expectedChunkIndex)) {
+      const payload = item.pendingChunks.get(item.expectedChunkIndex);
+      item.pendingChunks.delete(item.expectedChunkIndex);
+      item.expectedChunkIndex += 1;
 
-    item.hasher.update(buf);
+      this.hashBridge.update(item.id, payload);
 
-    if (item.writable) {
-      await item.writable.write(buf);
-    } else if (item.chunks) {
-      item.chunks.push(buf);
-    }
+      if (item.writable) {
+        await item.writable.write(payload);
+      } else if (item.chunks) {
+        item.chunks.push(payload);
+      }
 
-    item.transferred += buf.byteLength;
-    const now = performance.now();
-    if (now - item.lastUiTs >= 100 || item.transferred >= item.size) {
-      item.lastUiTs = now;
-      const elapsed = Math.max(0.05, (now - item.startTs) / 1000);
-      const speedBps = item.transferred / elapsed;
-      item.speedBps = speedBps;
-      item.pct = item.size > 0 ? Math.min(100, Math.round((item.transferred / item.size) * 100)) : 100;
-      item.etaSec = speedBps > 0 ? (item.size - item.transferred) / speedBps : null;
-      this._emit(item);
+      item.transferred += payload.byteLength;
+      const now = performance.now();
+      if (now - item.lastUiTs >= 100 || item.transferred >= item.size) {
+        item.lastUiTs = now;
+        const elapsed = Math.max(0.05, (now - item.startTs) / 1000);
+        const speedBps = item.transferred / elapsed;
+        item.speedBps = speedBps;
+        item.pct = item.size > 0 ? Math.min(100, Math.round((item.transferred / item.size) * 100)) : 100;
+        item.etaSec = speedBps > 0 ? (item.size - item.transferred) / speedBps : null;
+        this._emit(item);
+
+        const dt = (now - item.lastSampleTs) / 1000;
+        if (dt >= 0.25) {
+          this.onThroughputSample((item.transferred - item.lastSampleBytes) / dt);
+          item.lastSampleBytes = item.transferred;
+          item.lastSampleTs = now;
+        }
+      }
     }
   }
 
   async _finalizeIncomingFile(item, expectedSha256) {
     if (item.cancelled) return;
+    await this._drainOrderedChunks(item);
 
-    const computedSha = item.hasher.hex();
+    const computedSha = await this.hashBridge.digest(item.id);
     item.sha256 = computedSha;
     item.expectedSha256 = expectedSha256 || null;
     item.hashMatch = expectedSha256 ? computedSha === expectedSha256 : true;
@@ -456,19 +683,16 @@ export class FileTransferManager {
       const blob = new Blob(item.chunks, { type: item.mime });
       item.chunks = null;
       item.downloadUrl = URL.createObjectURL(blob);
-      // Tự động lưu về máy nếu kích thước bình thường
       const a = document.createElement('a');
       a.href = item.downloadUrl;
-      a.download = item.name;
+      a.download = item.baseName;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
     }
 
     item.status = 'done';
-    if (this.currentIncomingId === item.id) {
-      this.currentIncomingId = null;
-    }
+    this.seqToTransfer.delete(item.fileSeq);
 
     this._sendControl({
       kind: 'file_sha256_ack',
@@ -477,20 +701,24 @@ export class FileTransferManager {
     });
 
     if (!item.hashMatch) {
-      this.onToast(`Cảnh báo: Mã SHA-256 của "${item.name}" không khớp!`);
+      this.onToast(`Cảnh báo: Mã SHA-256 của "${item.baseName}" không khớp!`);
     }
     this._emit(item);
+    this._releaseWakeLockIfIdle();
   }
 
   reset() {
     for (const item of this.transfers.values()) {
+      this.hashBridge.dispose(item.id);
       if (item.downloadUrl) URL.revokeObjectURL(item.downloadUrl);
       if (item.writable) item.writable.abort().catch(() => {});
+      item.pendingChunks?.clear();
     }
     this.transfers.clear();
+    this.seqToTransfer.clear();
     this.sendQueue = [];
     this.isSending = false;
-    this.currentIncomingId = null;
-    this.channel = null;
+    this.channels = [];
+    this._releaseWakeLockIfIdle();
   }
 }

@@ -24,11 +24,11 @@ export async function computeSas4Digits(fpA, fpB) {
 }
 
 /**
- * Quản lý vòng đời kết nối WebRTC P2P:
+ * Quản lý vòng đời kết nối WebRTC P2P hiệu năng cao:
  *   Bước 1: Tạo RTCPeerConnection với cấu hình STUN/TURN từ /config/ice.config.js
- *   Bước 2: Host tạo 2 RTCDataChannel riêng biệt (Files + Chat) và tạo SDP Offer
+ *   Bước 2: Host mở 4 RTCDataChannel song song cho File (peerdrop-files-0..3) + 1 kênh Chat riêng
  *   Bước 3: Signaling server chỉ chuyển SDP Offer/Answer & ICE candidates giữa 2 peer
- *   Bước 4: Thiết lập kết nối DTLS P2P trực tiếp, sinh mã xác nhận 4 chữ số & đọc getStats()
+ *   Bước 4: Kết nối DTLS trực tiếp, sinh mã SAS 4 số & đọc getStats() theo thời gian thực
  */
 export class PeerDropWebRTC {
   constructor({
@@ -36,7 +36,7 @@ export class PeerDropWebRTC {
     onStateChange,
     onStatsUpdate,
     onVerificationCode,
-    onFileChannelOpen,
+    onFileChannelsOpen,
     onFileMessage,
     onChatChannelOpen,
     onChatMessage,
@@ -45,15 +45,15 @@ export class PeerDropWebRTC {
     this.onStateChange = onStateChange;
     this.onStatsUpdate = onStatsUpdate;
     this.onVerificationCode = onVerificationCode;
-    this.onFileChannelOpen = onFileChannelOpen;
+    this.onFileChannelsOpen = onFileChannelsOpen;
     this.onFileMessage = onFileMessage;
     this.onChatChannelOpen = onChatChannelOpen;
     this.onChatMessage = onChatMessage;
 
     /** @type {RTCPeerConnection | null} */
     this.pc = null;
-    /** @type {RTCDataChannel | null} */
-    this.fileChannel = null;
+    /** @type {(RTCDataChannel | null)[]} */
+    this.fileChannels = new Array(TRANSFER_CONFIG.DATA_LANES).fill(null);
     /** @type {RTCDataChannel | null} */
     this.chatChannel = null;
 
@@ -64,6 +64,8 @@ export class PeerDropWebRTC {
     this.localFingerprint = '';
     this.remoteFingerprint = '';
     this.sasComputed = false;
+    this.fileReadyNotified = false;
+    this.lastStatsSnapshot = null;
   }
 
   /**
@@ -74,6 +76,8 @@ export class PeerDropWebRTC {
     this.close(false);
     this.isInitiator = isInitiator;
     this.sasComputed = false;
+    this.fileReadyNotified = false;
+    this.lastStatsSnapshot = null;
     this.onStateChange('connecting', 'Đang bắt tay WebRTC P2P...');
 
     // Bước 1: Tạo RTCPeerConnection (mã hóa DTLS được bật mặc định theo chuẩn WebRTC)
@@ -115,12 +119,15 @@ export class PeerDropWebRTC {
       }
     };
 
-    // Bước 3: Host chủ động tạo 2 DataChannel tách biệt + tạo SDP Offer
+    // Bước 3: Host tạo 4 DataChannel song song cho File + 1 DataChannel riêng cho Chat → tạo Offer
     if (isInitiator) {
-      this.fileChannel = this.pc.createDataChannel(TRANSFER_CONFIG.FILES_CHANNEL_LABEL, {
-        ordered: true,
-      });
-      this._bindFileChannel(this.fileChannel);
+      for (let lane = 0; lane < TRANSFER_CONFIG.DATA_LANES; lane++) {
+        const ch = this.pc.createDataChannel(`${TRANSFER_CONFIG.FILES_CHANNEL_PREFIX}${lane}`, {
+          ordered: true,
+        });
+        this.fileChannels[lane] = ch;
+        this._bindFileChannel(ch, lane);
+      }
 
       this.chatChannel = this.pc.createDataChannel(TRANSFER_CONFIG.CHAT_CHANNEL_LABEL, {
         ordered: true,
@@ -132,12 +139,15 @@ export class PeerDropWebRTC {
       this.localFingerprint = extractSdpFingerprint(offer.sdp);
       this.onSignal('offer', { type: offer.type, sdp: offer.sdp });
     } else {
-      // Guest nhận DataChannel do Host mở thông qua sự kiện ondatachannel
+      // Guest nhận các DataChannel do Host mở thông qua sự kiện ondatachannel
       this.pc.ondatachannel = (ev) => {
         const ch = ev.channel;
-        if (ch.label === TRANSFER_CONFIG.FILES_CHANNEL_LABEL) {
-          this.fileChannel = ch;
-          this._bindFileChannel(ch);
+        if (ch.label.startsWith(TRANSFER_CONFIG.FILES_CHANNEL_PREFIX)) {
+          const lane = Number(ch.label.slice(TRANSFER_CONFIG.FILES_CHANNEL_PREFIX.length));
+          if (Number.isInteger(lane) && lane >= 0 && lane < TRANSFER_CONFIG.DATA_LANES) {
+            this.fileChannels[lane] = ch;
+            this._bindFileChannel(ch, lane);
+          }
         } else if (ch.label === TRANSFER_CONFIG.CHAT_CHANNEL_LABEL) {
           this.chatChannel = ch;
           this._bindChatChannel(ch);
@@ -153,7 +163,6 @@ export class PeerDropWebRTC {
     if (!this.pc) return;
 
     if (signalType === 'offer') {
-      // Guest nhận Offer → setRemoteDescription → tạo Answer → gửi lại cho Host
       await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
       this.remoteFingerprint = extractSdpFingerprint(payload.sdp);
       await this._flushPendingIce();
@@ -164,13 +173,11 @@ export class PeerDropWebRTC {
       this.onSignal('answer', { type: answer.type, sdp: answer.sdp });
       await this._maybeEmitSas();
     } else if (signalType === 'answer') {
-      // Host nhận Answer → setRemoteDescription → hoàn tất trao đổi SDP
       await this.pc.setRemoteDescription(new RTCSessionDescription(payload));
       this.remoteFingerprint = extractSdpFingerprint(payload.sdp);
       await this._flushPendingIce();
       await this._maybeEmitSas();
     } else if (signalType === 'ice') {
-      // Nếu chưa có remoteDescription thì tạm giữ ICE candidate vào hàng đợi
       if (this.pc.remoteDescription && this.pc.remoteDescription.type) {
         try {
           await this.pc.addIceCandidate(new RTCIceCandidate(payload));
@@ -202,16 +209,21 @@ export class PeerDropWebRTC {
     this.onVerificationCode(code);
   }
 
-  _bindFileChannel(ch) {
+  _bindFileChannel(ch, lane) {
     ch.binaryType = 'arraybuffer';
     ch.bufferedAmountLowThreshold = TRANSFER_CONFIG.BUFFERED_LOW_THRESHOLD;
     ch.onopen = () => {
       this._maybeEmitSas();
-      this.onFileChannelOpen(ch);
+      if (!this.fileReadyNotified && this.fileChannels[0]?.readyState === 'open') {
+        this.fileReadyNotified = true;
+        this.onFileChannelsOpen(this.fileChannels);
+      }
     };
-    ch.onmessage = (ev) => this.onFileMessage(ev.data);
+    ch.onmessage = (ev) => this.onFileMessage(ev.data, lane);
     ch.onclose = () => {
-      this.onStateChange('disconnected', 'Kênh truyền file đã đóng');
+      if (lane === 0) {
+        this.onStateChange('disconnected', 'Kênh truyền file đã đóng');
+      }
     };
   }
 
@@ -248,14 +260,11 @@ export class PeerDropWebRTC {
   _startStatsPolling() {
     clearInterval(this.statsTimer);
     this._pollStatsOnce();
-    this.statsTimer = setInterval(() => this._pollStatsOnce(), 2000);
+    this.statsTimer = setInterval(() => this._pollStatsOnce(), 1500);
   }
 
   /**
-   * Đọc RTCPeerConnection.getStats() để xác định loại đường truyền thực tế:
-   * - host: Mạng LAN / Wi-Fi nội bộ trực tiếp
-   * - srflx / prflx: Qua NAT traversal (STUN)
-   * - relay: Qua TURN relay server
+   * Đọc RTCPeerConnection.getStats() để xác định loại đường truyền, RTT và băng thông thực tế.
    */
   async _pollStatsOnce() {
     if (!this.pc) return;
@@ -296,7 +305,22 @@ export class PeerDropWebRTC {
           typeof selectedPair.currentRoundTripTime === 'number'
             ? Math.round(selectedPair.currentRoundTripTime * 1000)
             : null;
-        this.onStatsUpdate({ candidateType, protocol, rttMs });
+
+        const now = performance.now();
+        const totalBytes =
+          (selectedPair.bytesSent || 0) + (selectedPair.bytesReceived || 0);
+        let mbps = 0;
+        if (this.lastStatsSnapshot) {
+          const dt = (now - this.lastStatsSnapshot.ts) / 1000;
+          const dBytes = Math.max(0, totalBytes - this.lastStatsSnapshot.totalBytes);
+          if (dt > 0.1) {
+            mbps = (dBytes * 8) / (dt * 1_000_000);
+          }
+        }
+        this.lastStatsSnapshot = { ts: now, totalBytes };
+
+        const openLanes = this.fileChannels.filter((c) => c && c.readyState === 'open').length;
+        this.onStatsUpdate({ candidateType, protocol, rttMs, mbps, openLanes });
       }
     } catch {
       // Ignore stats failure
@@ -310,10 +334,15 @@ export class PeerDropWebRTC {
     this.localFingerprint = '';
     this.remoteFingerprint = '';
     this.sasComputed = false;
+    this.fileReadyNotified = false;
+    this.lastStatsSnapshot = null;
 
-    if (this.fileChannel) {
-      try { this.fileChannel.close(); } catch {}
-      this.fileChannel = null;
+    for (let i = 0; i < this.fileChannels.length; i++) {
+      const ch = this.fileChannels[i];
+      if (ch) {
+        try { ch.close(); } catch {}
+        this.fileChannels[i] = null;
+      }
     }
     if (this.chatChannel) {
       try { this.chatChannel.close(); } catch {}

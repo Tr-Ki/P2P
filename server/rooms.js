@@ -8,6 +8,7 @@ export const MAX_NAME_LENGTH = 40;
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_REGEX = /^[A-Z0-9]{6}$/;
+const PEER_ID_REGEX = /^pd_[a-f0-9]{12}$/;
 const ALLOWED_SIGNAL_TYPES = new Set(['offer', 'answer', 'ice']);
 const ALLOWED_MESSAGE_TYPES = new Set([
   'create_room',
@@ -15,6 +16,8 @@ const ALLOWED_MESSAGE_TYPES = new Set([
   'signal',
   'leave_room',
   'ping',
+  'set_presence',
+  'nearby_connect',
 ]);
 
 export function sanitizeDisplayName(raw, fallback) {
@@ -26,6 +29,18 @@ export function sanitizeDisplayName(raw, fallback) {
 export function normalizeRoomCode(raw) {
   if (typeof raw !== 'string') return '';
   return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, ROOM_CODE_LENGTH);
+}
+
+export function hashNetworkBucket(ip) {
+  let norm = String(ip || 'unknown').trim();
+  if (norm.startsWith('::ffff:')) norm = norm.slice(7);
+  if (norm === '::1' || norm === '127.0.0.1') norm = 'localhost';
+  // Gộp các thiết bị trong cùng dải LAN /24 hoặc cùng IP WAN vào cùng bucket ẩn danh
+  const ipv4Parts = norm.split('.');
+  if (ipv4Parts.length === 4 && (norm.startsWith('192.168.') || norm.startsWith('10.') || norm.startsWith('172.'))) {
+    norm = `${ipv4Parts[0]}.${ipv4Parts[1]}.${ipv4Parts[2]}.0/24`;
+  }
+  return crypto.createHash('sha256').update(`peerdrop_net:${norm}`).digest('hex').slice(0, 12);
 }
 
 export function validateSignalingPayload(rawText) {
@@ -76,6 +91,33 @@ export function validateSignalingPayload(rawText) {
     };
   }
 
+  if (msg.type === 'set_presence') {
+    const deviceType = msg.deviceType === 'mobile' ? 'mobile' : 'desktop';
+    return {
+      ok: true,
+      message: {
+        type: 'set_presence',
+        name: sanitizeDisplayName(msg.name, 'Thiết bị PeerDrop'),
+        deviceType,
+        discoverable: msg.discoverable !== false,
+      },
+    };
+  }
+
+  if (msg.type === 'nearby_connect') {
+    if (typeof msg.targetPeerId !== 'string' || !PEER_ID_REGEX.test(msg.targetPeerId)) {
+      return { ok: false, error: 'Mã thiết bị mục tiêu không hợp lệ.' };
+    }
+    return {
+      ok: true,
+      message: {
+        type: 'nearby_connect',
+        targetPeerId: msg.targetPeerId,
+        name: sanitizeDisplayName(msg.name, 'Thiết bị gần đây'),
+      },
+    };
+  }
+
   if (msg.type === 'signal') {
     if (!ALLOWED_SIGNAL_TYPES.has(msg.signalType)) {
       return { ok: false, error: 'Loại tín hiệu WebRTC không hợp lệ.' };
@@ -115,6 +157,62 @@ export class RoomManager {
     this.rooms = new Map();
     /** @type {Map<any, string>} */
     this.socketToRoom = new Map();
+    /** @type {Map<any, {peerId:string, name:string, deviceType:string, bucket:string, discoverable:boolean}>} */
+    this.peers = new Map();
+  }
+
+  registerPeer(socket, ip) {
+    const peerId = `pd_${crypto.randomBytes(6).toString('hex')}`;
+    const bucket = hashNetworkBucket(ip);
+    const info = {
+      peerId,
+      name: 'Thiết bị PeerDrop',
+      deviceType: 'desktop',
+      bucket,
+      discoverable: true,
+    };
+    this.peers.set(socket, info);
+    return info;
+  }
+
+  updatePresence(socket, { name, deviceType, discoverable }) {
+    const info = this.peers.get(socket);
+    if (!info) return null;
+    info.name = sanitizeDisplayName(name, info.name);
+    info.deviceType = deviceType === 'mobile' ? 'mobile' : 'desktop';
+    info.discoverable = Boolean(discoverable);
+    return info;
+  }
+
+  getNearbyPeers(socket) {
+    const self = this.peers.get(socket);
+    if (!self) return [];
+    const list = [];
+    for (const [sock, info] of this.peers.entries()) {
+      if (sock === socket) continue;
+      if (!info.discoverable) continue;
+      if (info.bucket !== self.bucket) continue;
+      if (this.socketToRoom.has(sock)) continue; // Đang trong phòng khác
+      list.push({
+        peerId: info.peerId,
+        name: info.name,
+        deviceType: info.deviceType,
+      });
+    }
+    return list;
+  }
+
+  findPeerSocketById(peerId) {
+    for (const [sock, info] of this.peers.entries()) {
+      if (info.peerId === peerId) return { socket: sock, info };
+    }
+    return null;
+  }
+
+  removePeer(socket) {
+    const info = this.peers.get(socket);
+    this.peers.delete(socket);
+    return info || null;
   }
 
   generateCode() {

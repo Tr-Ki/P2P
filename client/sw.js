@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peerdrop-shell-v1';
+const CACHE_NAME = 'peerdrop-shell-v2';
 const ASSETS = [
   '/',
   '/index.html',
@@ -9,11 +9,15 @@ const ASSETS = [
   '/js/chat.js',
   '/js/manual.js',
   '/js/sha256.js',
+  '/js/hash.worker.js',
   '/config/ice.config.js',
   '/vendor/qrcode.js',
   '/vendor/html5-qrcode.min.js',
   '/manifest.webmanifest',
   '/icon.svg',
+  '/pwa-192x192.png',
+  '/pwa-512x512.png',
+  '/apple-touch-icon.png',
 ];
 
 self.addEventListener('install', (event) => {

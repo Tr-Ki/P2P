@@ -42,3 +42,31 @@ test('validateSignalingPayload rejects oversized, invalid types, and malformed S
     true
   );
 });
+
+test('RoomManager discovers nearby peers on same network bucket and excludes busy peers', () => {
+  const mgr = new RoomManager(600_000);
+  const s1 = { id: 's1' };
+  const s2 = { id: 's2' };
+  const s3 = { id: 's3' };
+
+  const p1 = mgr.registerPeer(s1, '192.168.1.10');
+  const p2 = mgr.registerPeer(s2, '192.168.1.25');
+  mgr.registerPeer(s3, '203.0.113.5'); // Mạng khác
+
+  mgr.updatePresence(s1, { name: 'Laptop', deviceType: 'desktop', discoverable: true });
+  mgr.updatePresence(s2, { name: 'iPhone', deviceType: 'mobile', discoverable: true });
+  mgr.updatePresence(s3, { name: 'Remote', deviceType: 'desktop', discoverable: true });
+
+  const nearby1 = mgr.getNearbyPeers(s1);
+  assert.equal(nearby1.length, 1);
+  assert.equal(nearby1[0].peerId, p2.peerId);
+  assert.equal(nearby1[0].name, 'iPhone');
+
+  // Khi s2 vào phòng thì không còn xuất hiện trong danh sách rảnh
+  const room = mgr.createRoom(s2, 'iPhone');
+  assert.equal(mgr.getNearbyPeers(s1).length, 0);
+  mgr.leaveRoom(s2);
+  assert.equal(mgr.getNearbyPeers(s1).length, 1);
+  assert.ok(p1.peerId.startsWith('pd_'));
+  assert.ok(room.code.length === 6);
+});

@@ -1,21 +1,42 @@
 {
   "id": "peerdrop-p2p-app",
-  "name": "PeerDrop — Truyền File & Chat P2P Trực Tiếp",
+  "name": "PeerDrop Pro — Truyền File & Chat P2P Trực Tiếp",
   "short_name": "PeerDrop",
-  "description": "Truyền file dung lượng lớn, chat realtime và chia sẻ link P2P trực tiếp qua WebRTC không qua server.",
+  "description": "Truyền file dung lượng lớn (>=1GB) tốc độ cao qua 4 kênh WebRTC song song, chat realtime và chia sẻ link trực tiếp giữa máy tính & điện thoại.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
-  "theme_color": "#0b0f17",
-  "background_color": "#0b0f17",
+  "theme_color": "#0b1020",
+  "background_color": "#0b1020",
   "lang": "vi",
   "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
     {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
-  ]
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": {
+      "title": "shared_title",
+      "text": "shared_text",
+      "url": "shared_url"
+    }
+  }
 }
