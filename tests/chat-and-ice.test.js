@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { escapeHtml, PeerChatManager } from '../client/js/chat.js';
 import { buildTurnIceServersFromConfig, resolveDynamicIceConfig } from '../client/js/ice-runtime.js';
+
+test('PWA manifest is valid JSON with proper share_target enctype', () => {
+  const manifestPath = path.resolve(process.cwd(), 'client/manifest.webmanifest');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal(manifest.share_target.method, 'GET');
+  assert.equal(manifest.share_target.enctype, 'application/x-www-form-urlencoded');
+});
 
 test('PeerChatManager queues outgoing chat during handshake and flushes on open', () => {
   const sent = [];

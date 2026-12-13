@@ -373,6 +373,7 @@ export class PeerDropWebRTC {
 
   async _attemptIceRestart() {
     if (!this.pc || !this.isInitiator) return;
+    if (this.pc.signalingState !== 'stable') return;
     try {
       const offer = await this.pc.createOffer({ iceRestart: true });
       await this.pc.setLocalDescription(offer);

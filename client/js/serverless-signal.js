@@ -268,8 +268,10 @@ export class ServerlessSignalClient {
 
   resetRoomState() {
     clearTimeout(this.joinTimeoutTimer);
+    clearTimeout(this.joinAltBrokerTimer);
     clearInterval(this.joinRetryTimer);
     this.joinTimeoutTimer = null;
+    this.joinAltBrokerTimer = null;
     this.joinRetryTimer = null;
     this.room = null;
     this.role = null;
@@ -516,8 +518,26 @@ export class ServerlessSignalClient {
       sendHello();
     }, 1100);
 
+    // Nếu quá 4s chưa thấy host trên broker hiện tại và còn broker dự phòng -> tự đổi sang broker kia thử tìm host
+    if (this.brokers.length > 1) {
+      this.joinAltBrokerTimer = setTimeout(async () => {
+        if (this.joined || !this.room || this.role !== 'guest') return;
+        const nextUrl = this.brokers[(this.brokerIndex + 1) % this.brokers.length];
+        try {
+          await this._connectSingleBroker(nextUrl, 4000);
+          if (this.joined || !this.room) return;
+          this.brokerIndex = (this.brokerIndex + 1) % this.brokers.length;
+          await this._subscribeTopic(this.room.topic);
+          sendHello();
+        } catch {
+          // Giữ trạng thái timeout bên dưới xử lý
+        }
+      }, 4000);
+    }
+
     this.joinTimeoutTimer = setTimeout(() => {
       clearInterval(this.joinRetryTimer);
+      clearTimeout(this.joinAltBrokerTimer);
       if (!this.joined && this.role === 'guest') {
         this.resetRoomState();
         this.onMessage({
@@ -525,7 +545,7 @@ export class ServerlessSignalClient {
           message: 'Không tìm thấy phòng hoặc thiết bị tạo phòng đã đóng.',
         });
       }
-    }, 8000);
+    }, 9000);
   }
 
   async sendSignal(signalType, payload) {
