@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" data-theme="dark">
+<html lang="vi" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,7 +8,7 @@
       name="description"
       content="Truyền file dung lượng lớn (>=1GB) tốc độ cao qua 4 kênh WebRTC song song, radar LAN tự động, chat realtime và cài đặt như App điện thoại."
     />
-    <meta name="theme-color" content="#0b1020" />
+    <meta name="theme-color" id="metaThemeColor" content="#eaf2ff" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -19,7 +19,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Orbitron:wght@600;700;800&display=swap"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/css/style.css" />
@@ -29,7 +29,8 @@
       <div class="aurora-orb aurora-orb-1"></div>
       <div class="aurora-orb aurora-orb-2"></div>
       <div class="aurora-orb aurora-orb-3"></div>
-      <div class="hud-horizon-grid"></div>
+      <div class="aurora-orb aurora-orb-4"></div>
+      <div class="aurora-sheen-beam"></div>
     </div>
 
     <div class="app-shell">
@@ -73,7 +74,7 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
               <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>
             </svg>
-            <span id="themeLabel">Giao diện Sáng</span>
+            <span id="themeLabel">Nebula Tối</span>
           </button>
         </div>
       </header>
@@ -81,6 +82,42 @@
       <!-- SCREEN 1: PAIRING (NEARBY RADAR + 6-CHAR ROOM + SERVERLESS MANUAL) -->
       <main id="pairingScreen">
         <div style="display: grid; gap: 16px;">
+          <!-- Luminous Flagship Hero Banner -->
+          <section class="hero-ribbon" aria-label="Giới thiệu PeerDrop">
+            <div class="hero-text-col">
+              <div class="hero-eyebrow mono">
+                <span class="dot dot-ok"></span>
+                <span>HYPER-MESH P2P · 4-LANE WEBRTC + E2E AUTO-RELAY</span>
+              </div>
+              <h2 class="hero-headline">
+                Chia sẻ tệp &amp; ảnh <span class="hero-gradient-word">tức thì</span> qua mọi mạng
+              </h2>
+              <p class="hero-sub">
+                Truyền trực tiếp giữa điện thoại và máy tính bằng mã 6 ký tự hoặc quét QR — tự động xuyên 4G/5G và Wi-Fi khác mạng, mã hóa đầu cuối AES-256-GCM.
+              </p>
+            </div>
+            <div class="hero-badges">
+              <div class="hero-chip">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="2.2" aria-hidden="true">
+                  <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
+                </svg>
+                <span>4 kênh song song ≥1GB</span>
+              </div>
+              <div class="hero-chip">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2.2" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                </svg>
+                <span>Bảo mật DTLS &amp; SHA-256</span>
+              </div>
+              <div class="hero-chip">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--violet)" stroke-width="2.2" aria-hidden="true">
+                  <path d="M5 12.55a11 11 0 0114.08 0M1.42 9a16 16 0 0121.16 0M8.53 16.11a6 6 0 016.95 0M12 20h.01"/>
+                </svg>
+                <span>Chạy cả Wi-Fi &amp; 4G/5G</span>
+              </div>
+            </div>
+          </section>
+
           <div class="row-gap" style="justify-content: space-between;">
             <div class="tabs" role="tablist" aria-label="Chế độ ghép đôi">
               <button type="button" class="tab-btn active" role="tab" aria-selected="true" id="tabSignalingMode">

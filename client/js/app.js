@@ -27,17 +27,51 @@ function showToast(message) {
 }
 
 function initTheme() {
-  const saved = localStorage.getItem('peerdrop_theme') || 'dark';
-  document.documentElement.setAttribute('data-theme', saved);
-  $('themeLabel').textContent = saved === 'dark' ? 'Giao diện Sáng' : 'Giao diện Tối';
+  const saved = localStorage.getItem('peerdrop_theme_v2') || 'light';
+  const apply = (mode) => {
+    document.documentElement.setAttribute('data-theme', mode);
+    $('themeLabel').textContent = mode === 'dark' ? 'Aurora Sáng' : 'Nebula Tối';
+    const meta = document.getElementById('metaThemeColor');
+    if (meta) meta.setAttribute('content', mode === 'dark' ? '#0f1b3d' : '#eaf2ff');
+  };
+  apply(saved);
 
   $('themeToggleBtn').addEventListener('click', () => {
-    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    const cur = document.documentElement.getAttribute('data-theme') || 'light';
     const next = cur === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
-    localStorage.setItem('peerdrop_theme', next);
-    $('themeLabel').textContent = next === 'dark' ? 'Giao diện Sáng' : 'Giao diện Tối';
+    localStorage.setItem('peerdrop_theme_v2', next);
+    apply(next);
+    drawSparkline();
   });
+}
+
+function initGlassSpotlight() {
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return;
+  let rafId = 0;
+  let activeCard = null;
+  let lastX = 0;
+  let lastY = 0;
+
+  document.addEventListener(
+    'pointermove',
+    (e) => {
+      const card = e.target?.closest?.('.card, .dropzone');
+      if (!card) return;
+      activeCard = card;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          if (!activeCard) return;
+          const rect = activeCard.getBoundingClientRect();
+          activeCard.style.setProperty('--mx', `${Math.round(lastX - rect.left)}px`);
+          activeCard.style.setProperty('--my', `${Math.round(lastY - rect.top)}px`);
+        });
+      }
+    },
+    { passive: true }
+  );
 }
 
 let deferredPwaPrompt = null;
@@ -91,10 +125,11 @@ function drawSparkline() {
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
 
+  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
   const maxVal = Math.max(1, ...speedHistory);
   const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, 'rgba(0, 229, 255, 0.36)');
-  grad.addColorStop(1, 'rgba(0, 229, 255, 0.0)');
+  grad.addColorStop(0, isDark ? 'rgba(56, 189, 248, 0.36)' : 'rgba(37, 99, 235, 0.28)');
+  grad.addColorStop(1, 'rgba(56, 189, 248, 0.0)');
 
   ctx.beginPath();
   for (let i = 0; i < speedHistory.length; i++) {
@@ -103,7 +138,7 @@ function drawSparkline() {
     if (i === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   }
-  ctx.strokeStyle = '#00e5ff';
+  ctx.strokeStyle = isDark ? '#38bdf8' : '#2563eb';
   ctx.lineWidth = 2;
   ctx.stroke();
 
@@ -1239,6 +1274,7 @@ function bindEvents() {
 }
 
 initTheme();
+initGlassSpotlight();
 initPWA();
 syncTurnUiBadge();
 bindEvents();
