@@ -1463,6 +1463,104 @@ html[data-theme="dark"] .toast {
   align-items: stretch;
 }
 
+.pairing-stack {
+  display: grid;
+  gap: 16px;
+}
+
+@media (max-width: 767px) {
+  .app-shell {
+    padding: 10px 12px 84px;
+    gap: 10px;
+  }
+
+  .topbar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+  }
+
+  .brand-title {
+    font-size: 16px;
+  }
+
+  .brand-sub,
+  .pro-chip {
+    display: none;
+  }
+
+  .topbar-actions {
+    width: 100%;
+    gap: 8px;
+  }
+
+  .topbar-actions .pill,
+  .topbar-actions .btn-sm {
+    padding: 6px 10px;
+    font-size: 12px;
+    min-height: 36px;
+  }
+
+  .pairing-stack {
+    gap: 12px;
+  }
+
+  #signalingPanel,
+  #manualPanel {
+    order: 1;
+  }
+
+  #nearbyRadarSection {
+    order: 2;
+    padding: 12px 14px;
+  }
+
+  .pairing-controls-row {
+    order: 3;
+    gap: 10px;
+  }
+
+  .hero-ribbon {
+    order: 4;
+    padding: 14px;
+  }
+
+  #signalingPanel .card,
+  #manualPanel .card {
+    padding: 14px;
+  }
+
+  #signalingPanel .card-desc {
+    margin-bottom: 10px;
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  #signalingPanel .btn,
+  #manualPanel .btn {
+    min-height: 44px;
+  }
+
+  .grid-2 {
+    gap: 12px;
+  }
+
+  .pairing-controls-row .tabs {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .pairing-controls-row > div:last-child {
+    width: 100% !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;

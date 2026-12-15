@@ -81,7 +81,7 @@
 
       <!-- SCREEN 1: PAIRING (NEARBY RADAR + 6-CHAR ROOM + SERVERLESS MANUAL) -->
       <main id="pairingScreen">
-        <div style="display: grid; gap: 16px;">
+        <div class="pairing-stack">
           <!-- Luminous Flagship Hero Banner -->
           <section class="hero-ribbon" aria-label="Giới thiệu PeerDrop">
             <div class="hero-text-col">
@@ -118,7 +118,7 @@
             </div>
           </section>
 
-          <div class="row-gap" style="justify-content: space-between;">
+          <div class="row-gap pairing-controls-row" style="justify-content: space-between;">
             <div class="tabs" role="tablist" aria-label="Chế độ ghép đôi">
               <button type="button" class="tab-btn active" role="tab" aria-selected="true" id="tabSignalingMode">
                 Phòng 6 ký tự / QR &amp; Radar
