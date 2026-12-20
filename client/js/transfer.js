@@ -157,6 +157,10 @@ export class FileTransferManager {
     this.transfers = new Map();
     /** @type {Map<number, any>} */
     this.seqToTransfer = new Map();
+    /** @type {Map<number, Map<number, Uint8Array>>} */
+    this.earlyChunksBySeq = new Map();
+    /** @type {Set<number>} */
+    this.finishedSeqs = new Set();
 
     /** @type {FileSystemDirectoryHandle | null} */
     this.saveDirHandle = null;
@@ -298,6 +302,17 @@ export class FileTransferManager {
       t.resumeWaiter();
       t.resumeWaiter = null;
     }
+    if (t.ackWaiter) {
+      t.ackWaiter();
+      t.ackWaiter = null;
+    }
+    clearTimeout(t.finalizeWatchdog);
+    t.finalizeWatchdog = null;
+    if (t.fileSeq) {
+      this.finishedSeqs.add(t.fileSeq);
+      this.seqToTransfer.delete(t.fileSeq);
+      this.earlyChunksBySeq.delete(t.fileSeq);
+    }
     this._sendControl({ kind: 'file_cancel', id });
     this.hashBridge.dispose(id);
     if (t.writable) {
@@ -318,20 +333,26 @@ export class FileTransferManager {
   }
 
   /**
-   * Chọn lane WebRTC ít tắc nghẽn nhất trong 4 lane; chỉ chờ khi TẤT CẢ các lane đều đầy.
+   * Chọn lane WebRTC ít tắc nghẽn nhất trong 4 lane; vòng lặp while bảo đảm không bao giờ tràn bộ đệm SCTP.
    */
-  async _pickLeastBufferedLaneAndSend(frameBytes) {
-    const lanes = this._getOpenFileLanes();
-    if (!lanes.length) throw new Error('DataChannel đã đóng.');
+  async _pickLeastBufferedLaneAndSend(frameBytes, item) {
+    while (true) {
+      if (item?.cancelled) throw new Error('CANCELLED');
+      const lanes = this._getOpenFileLanes();
+      if (!lanes.length) throw new Error('DataChannel đã đóng.');
 
-    let best = lanes[0];
-    for (let i = 1; i < lanes.length; i++) {
-      if (lanes[i].bufferedAmount < best.bufferedAmount) {
-        best = lanes[i];
+      let best = lanes[0];
+      for (let i = 1; i < lanes.length; i++) {
+        if (lanes[i].bufferedAmount < best.bufferedAmount) {
+          best = lanes[i];
+        }
       }
-    }
 
-    if (best.bufferedAmount > TRANSFER_CONFIG.MAX_BUFFERED_AMOUNT) {
+      if (best.bufferedAmount <= TRANSFER_CONFIG.MAX_BUFFERED_AMOUNT) {
+        best.send(frameBytes);
+        return;
+      }
+
       await new Promise((resolve) => {
         let done = false;
         const finish = () => {
@@ -351,14 +372,51 @@ export class FileTransferManager {
         }
       });
     }
+  }
 
-    const openNow = this._getOpenFileLanes();
-    if (!openNow.length) throw new Error('DataChannel đã đóng.');
-    let target = openNow[0];
-    for (let i = 1; i < openNow.length; i++) {
-      if (openNow[i].bufferedAmount < target.bufferedAmount) target = openNow[i];
+  /**
+   * Đợi tất cả các lane xả hết bộ đệm gửi trước khi đóng gói file_done / sang file kế tiếp.
+   */
+  async _drainAllLanes(item, timeoutMs = 15000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!item?.cancelled && Date.now() < deadline) {
+      const lanes = this._getOpenFileLanes();
+      if (!lanes.length) return;
+      const maxBuffered = lanes.reduce((m, l) => Math.max(m, l.bufferedAmount || 0), 0);
+      if (maxBuffered === 0) return;
+
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          for (const l of lanes) {
+            l.removeEventListener('bufferedamountlow', finish);
+            l.removeEventListener('close', finish);
+          }
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 30);
+        for (const l of lanes) {
+          l.addEventListener('bufferedamountlow', finish);
+          l.addEventListener('close', finish);
+        }
+      });
     }
-    target.send(frameBytes);
+  }
+
+  async _waitForReceiverAck(item, timeoutMs = 15000) {
+    if (item.cancelled || item.hashMatch !== null || !this.isReady()) return;
+    await new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        if (item.ackWaiter === finish) item.ackWaiter = null;
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      item.ackWaiter = finish;
+    });
   }
 
   async _processQueue() {
@@ -427,7 +485,7 @@ export class FileTransferManager {
           view.setUint32(4, chunkIndex, false);
           frame.set(payload, 8);
 
-          await this._pickLeastBufferedLaneAndSend(frame);
+          await this._pickLeastBufferedLaneAndSend(frame, item);
 
           chunkIndex += 1;
           slabPos = end;
@@ -455,6 +513,7 @@ export class FileTransferManager {
       }
 
       if (!item.cancelled && this.isReady()) {
+        await this._drainAllLanes(item);
         const digestHex = await this.hashBridge.digest(item.id);
         item.sha256 = digestHex;
         item.pct = 100;
@@ -467,6 +526,10 @@ export class FileTransferManager {
           sha256: digestHex,
         });
         this._emit(item);
+        // Đợi bên nhận xác nhận ghi xong & giải phóng RAM trước khi đổ file tiếp theo (tránh tranh chấp đa lane)
+        if (this.sendQueue.length > 0) {
+          await this._waitForReceiverAck(item, 15000);
+        }
       } else if (item.cancelled) {
         item.status = 'cancelled';
         this._emit(item);
@@ -501,13 +564,32 @@ export class FileTransferManager {
       return;
     }
 
-    if (data instanceof ArrayBuffer && data.byteLength >= 8) {
-      const view = new DataView(data);
+    const bytes =
+      data instanceof ArrayBuffer
+        ? new Uint8Array(data)
+        : ArrayBuffer.isView(data)
+          ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+          : null;
+
+    if (bytes && bytes.byteLength >= 8) {
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       const fileSeq = view.getUint32(0, false);
       const chunkIndex = view.getUint32(4, false);
-      const payload = new Uint8Array(data, 8);
+      const payload = bytes.subarray(8);
+      if (this.finishedSeqs.has(fileSeq)) return;
+
       const item = this.seqToTransfer.get(fileSeq);
-      if (!item || item.cancelled) return;
+      if (!item) {
+        // Chunk trên lane phụ đến trước file_meta trên lane 0 → giữ tạm, không bao giờ đánh rơi
+        let earlyMap = this.earlyChunksBySeq.get(fileSeq);
+        if (!earlyMap) {
+          earlyMap = new Map();
+          this.earlyChunksBySeq.set(fileSeq, earlyMap);
+        }
+        earlyMap.set(chunkIndex, payload);
+        return;
+      }
+      if (item.cancelled) return;
 
       item.pendingChunks.set(chunkIndex, payload);
       item.writeChain = item.writeChain.then(() => this._drainOrderedChunks(item));
@@ -542,6 +624,9 @@ export class FileTransferManager {
         storageMode: this.saveDirHandle ? 'fs-access' : 'blob',
         expectedChunkIndex: 0,
         pendingChunks: new Map(),
+        doneMeta: null,
+        finalizing: false,
+        finalizeWatchdog: null,
         writeChain: Promise.resolve(),
         chunks: this.saveDirHandle ? null : [],
         writable: null,
@@ -554,7 +639,15 @@ export class FileTransferManager {
       this.hashBridge.init(item.id);
       this.transfers.set(item.id, item);
       if (item.fileSeq) {
+        this.finishedSeqs.delete(item.fileSeq);
         this.seqToTransfer.set(item.fileSeq, item);
+        const earlyMap = this.earlyChunksBySeq.get(item.fileSeq);
+        if (earlyMap) {
+          for (const [idx, buf] of earlyMap.entries()) {
+            item.pendingChunks.set(idx, buf);
+          }
+          this.earlyChunksBySeq.delete(item.fileSeq);
+        }
       }
 
       if (this.saveDirHandle) {
@@ -574,16 +667,22 @@ export class FileTransferManager {
         );
       }
 
+      if (item.pendingChunks.size > 0) {
+        item.writeChain = item.writeChain.then(() => this._drainOrderedChunks(item));
+      }
+
       this._emit(item);
       return;
     }
 
     if (msg.kind === 'file_done') {
       const item = this.transfers.get(msg.id);
-      if (!item) return;
-      item.writeChain = item.writeChain.then(() =>
-        this._finalizeIncomingFile(item, msg.sha256)
-      );
+      if (!item || item.cancelled) return;
+      item.doneMeta = {
+        totalChunks: Number.isFinite(Number(msg.totalChunks)) ? Number(msg.totalChunks) : null,
+        sha256: msg.sha256 || null,
+      };
+      item.writeChain = item.writeChain.then(() => this._maybeFinalizeIncoming(item));
       return;
     }
 
@@ -591,6 +690,10 @@ export class FileTransferManager {
       const item = this.transfers.get(msg.id);
       if (item) {
         item.hashMatch = Boolean(msg.match);
+        if (item.ackWaiter) {
+          item.ackWaiter();
+          item.ackWaiter = null;
+        }
         this._emit(item);
       }
       return;
@@ -625,6 +728,13 @@ export class FileTransferManager {
       if (item && item.status !== 'done' && item.status !== 'cancelled') {
         item.cancelled = true;
         item.status = 'cancelled';
+        clearTimeout(item.finalizeWatchdog);
+        item.finalizeWatchdog = null;
+        if (item.fileSeq) {
+          this.finishedSeqs.add(item.fileSeq);
+          this.seqToTransfer.delete(item.fileSeq);
+          this.earlyChunksBySeq.delete(item.fileSeq);
+        }
         this.hashBridge.dispose(item.id);
         if (item.writable) {
           item.writable.abort().catch(() => {});
@@ -674,6 +784,34 @@ export class FileTransferManager {
         }
       }
     }
+
+    if (item.doneMeta && !item.finalizing) {
+      await this._maybeFinalizeIncoming(item);
+    }
+  }
+
+  _scheduleFinalizeWatchdog(item) {
+    clearTimeout(item.finalizeWatchdog);
+    item.finalizeWatchdog = setTimeout(() => {
+      if (item.cancelled || item.finalizing || !item.doneMeta) return;
+      item.finalizing = true;
+      item.writeChain = item.writeChain.then(() =>
+        this._finalizeIncomingFile(item, item.doneMeta.sha256)
+      );
+    }, 15000);
+  }
+
+  async _maybeFinalizeIncoming(item) {
+    if (item.cancelled || item.finalizing || !item.doneMeta) return;
+    const { totalChunks, sha256 } = item.doneMeta;
+    if (totalChunks !== null && item.expectedChunkIndex < totalChunks) {
+      this._scheduleFinalizeWatchdog(item);
+      return;
+    }
+    clearTimeout(item.finalizeWatchdog);
+    item.finalizeWatchdog = null;
+    item.finalizing = true;
+    await this._finalizeIncomingFile(item, sha256);
   }
 
   async _finalizeIncomingFile(item, expectedSha256) {
@@ -703,7 +841,11 @@ export class FileTransferManager {
     }
 
     item.status = 'done';
-    this.seqToTransfer.delete(item.fileSeq);
+    if (item.fileSeq) {
+      this.finishedSeqs.add(item.fileSeq);
+      this.seqToTransfer.delete(item.fileSeq);
+      this.earlyChunksBySeq.delete(item.fileSeq);
+    }
 
     this._sendControl({
       kind: 'file_sha256_ack',
@@ -724,10 +866,14 @@ export class FileTransferManager {
       if (item.downloadUrl) URL.revokeObjectURL(item.downloadUrl);
       if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
       if (item.writable) item.writable.abort().catch(() => {});
+      clearTimeout(item.finalizeWatchdog);
+      if (item.ackWaiter) item.ackWaiter();
       item.pendingChunks?.clear();
     }
     this.transfers.clear();
     this.seqToTransfer.clear();
+    this.earlyChunksBySeq.clear();
+    this.finishedSeqs.clear();
     this.sendQueue = [];
     this.isSending = false;
     this.channels = [];

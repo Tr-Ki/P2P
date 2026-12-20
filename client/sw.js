@@ -1,4 +1,4 @@
-const CACHE_NAME = 'peerdrop-shell-v11';
+const CACHE_NAME = 'peerdrop-shell-v12';
 const ASSETS = [
   '/',
   '/index.html',
