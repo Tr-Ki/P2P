@@ -233,3 +233,54 @@ test('Receiver buffers chunks arriving before file_meta and waits for trailing c
 
   receiver.reset();
 });
+
+test('FileTransferManager adapts chunk size safely for WebRTC SCTP vs Tier-3 Relay and handles >4MB multi-slab prefetch', async () => {
+  const mgr = new FileTransferManager({ onTransferUpdate: () => {}, onToast: () => {} });
+  const dummy = { readyState: 'open', bufferedAmount: 0, bufferedAmountLowThreshold: 0 };
+
+  mgr.setChannels([dummy], { isRelay: true });
+  assert.equal(mgr.activeChunkSize, 16 * 1024);
+
+  mgr.setChannels([dummy], { maxMessageSize: 262144, isRelay: false });
+  assert.equal(mgr.activeChunkSize, 64 * 1024);
+
+  mgr.setChannels([dummy], { maxMessageSize: 32768, isRelay: false });
+  assert.equal(mgr.activeChunkSize, 31 * 1024);
+
+  mgr.reset();
+
+  // Multi-slab (>4MB) prefetch transfer verification
+  const pairs = Array.from({ length: 4 }, (_, i) => new MockLanePair(i === 0 ? 8 : 2));
+  const rxUpdates = new Map();
+  const sender = new FileTransferManager({ onTransferUpdate: () => {}, onToast: () => {} });
+  const receiver = new FileTransferManager({
+    onTransferUpdate: (t) => rxUpdates.set(t.id, t),
+    onToast: () => {},
+  });
+  for (const p of pairs) {
+    p.a.onmessage = (ev) => sender.handleMessage(ev.data);
+    p.b.onmessage = (ev) => receiver.handleMessage(ev.data);
+  }
+  sender.setChannels(pairs.map((p) => p.a), { maxMessageSize: 262144 });
+  receiver.setChannels(pairs.map((p) => p.b), { maxMessageSize: 262144 });
+
+  const bigBuf = crypto.randomBytes(5 * 1024 * 1024 + 333);
+  const expectedSha = crypto.createHash('sha256').update(bigBuf).digest('hex');
+  sender.enqueueFiles([makeMockFile('big_video.mp4', bigBuf, 'video/mp4')]);
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    const done = Array.from(rxUpdates.values()).find((t) => t.status === 'done');
+    if (done) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+
+  const rxItem = Array.from(rxUpdates.values())[0];
+  assert.equal(rxItem.status, 'done');
+  assert.equal(rxItem.transferred, bigBuf.byteLength);
+  assert.equal(rxItem.hashMatch, true);
+  assert.equal(rxItem.sha256, expectedSha);
+
+  sender.reset();
+  receiver.reset();
+});

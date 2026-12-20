@@ -123,7 +123,7 @@ export class RelayFallbackBridge {
     this.expectedRxSeq = 1;
     this.rxBuffer = new Map();
     this.retryTimer = null;
-    this.maxInFlight = 3;
+    this.maxInFlight = 8;
   }
 
   activate(announceToPeer = true) {

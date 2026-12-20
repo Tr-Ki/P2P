@@ -277,7 +277,7 @@ const relayBridge = new RelayFallbackBridge({
   onFileMessage: (data, lane) => transferManager.handleMessage(data, lane),
   onChatMessage: (raw) => chatManager.handleMessage(raw),
   onActivate: (fileCh, chatCh) => {
-    transferManager.setChannels([fileCh]);
+    transferManager.setChannels([fileCh], { isRelay: true });
     chatManager.setChannel(chatCh);
     $('natWarningBanner')?.classList.add('hidden');
     setP2pStatus('connected', 'Đã kết nối qua E2E Relay (Tự động vượt 4G)');
@@ -345,7 +345,10 @@ const rtc = new PeerDropWebRTC({
     if (relayBridge.active) {
       relayBridge.deactivate();
     }
-    transferManager.setChannels(channels);
+    transferManager.setChannels(channels, {
+      maxMessageSize: rtc.getMaxMessageSize(),
+      isRelay: false,
+    });
     $('natWarningBanner')?.classList.add('hidden');
     setP2pStatus('connected', 'Đã kết nối P2P trực tiếp');
     updateLaneConduitHud(channels.filter((c) => c && c.readyState === 'open').length);
@@ -789,10 +792,33 @@ function closeMediaLightbox() {
 }
 
 // ==================== UI RENDERERS (XSS-SAFE DOM) ====================
+function formatTransferInfoText(tx) {
+  const speedText = tx.speedBps > 0 && tx.status === 'active' ? ` · ${formatBytes(tx.speedBps)}/s` : '';
+  const etaText = tx.etaSec !== null && tx.status === 'active' ? ` · còn ${formatEta(tx.etaSec)}` : '';
+  const statusLabels = {
+    queued: 'Đang chờ',
+    active: 'Đang truyền',
+    paused: 'Tạm dừng',
+    done: tx.storageMode === 'fs-access' && tx.direction === 'receive' ? 'Đã ghi ra đĩa' : 'Hoàn tất',
+    cancelled: 'Đã hủy',
+    error: 'Lỗi truyền',
+  };
+  return `${formatBytes(tx.transferred)} / ${formatBytes(tx.size)} · ${statusLabels[tx.status] || tx.status}${speedText}${etaText}`;
+}
+
 function renderTransferItem(tx) {
-  updateLaneConduitHud(rtc.fileChannels?.filter((c) => c && c.readyState === 'open').length || 0);
   const list = $('transferList');
   let row = document.getElementById(`tx_${tx.id}`);
+
+  // Fast-path: đang truyền liên tục thì chỉ cập nhật text & thanh tiến độ (tránh tạo lại DOM 10 lần/giây)
+  if (row && row.dataset.status === tx.status && tx.status === 'active') {
+    if (row._pctEl) row._pctEl.textContent = `${tx.pct}%`;
+    if (row._fillEl) row._fillEl.style.width = `${tx.pct}%`;
+    if (row._infoEl) row._infoEl.textContent = formatTransferInfoText(tx);
+    return;
+  }
+
+  updateLaneConduitHud(rtc.fileChannels?.filter((c) => c && c.readyState === 'open').length || 0);
   if (!row) {
     row = document.createElement('div');
     row.id = `tx_${tx.id}`;
@@ -800,6 +826,7 @@ function renderTransferItem(tx) {
     list.prepend(row);
   }
 
+  row.dataset.status = tx.status;
   row.textContent = '';
 
   const head = document.createElement('div');
@@ -813,6 +840,7 @@ function renderTransferItem(tx) {
   pctEl.className = 'mono';
   pctEl.style.fontSize = '12px';
   pctEl.textContent = `${tx.pct}%`;
+  row._pctEl = pctEl;
 
   head.append(nameEl, pctEl);
 
@@ -821,6 +849,7 @@ function renderTransferItem(tx) {
   const fill = document.createElement('div');
   fill.className = 'progress-fill' + (tx.status === 'done' ? ' done' : '');
   fill.style.width = `${tx.pct}%`;
+  row._fillEl = fill;
   track.appendChild(fill);
 
   const meta = document.createElement('div');
@@ -828,17 +857,8 @@ function renderTransferItem(tx) {
 
   const infoSpan = document.createElement('span');
   infoSpan.className = 'mono';
-  const speedText = tx.speedBps > 0 && tx.status === 'active' ? ` · ${formatBytes(tx.speedBps)}/s` : '';
-  const etaText = tx.etaSec !== null && tx.status === 'active' ? ` · còn ${formatEta(tx.etaSec)}` : '';
-  const statusLabels = {
-    queued: 'Đang chờ',
-    active: 'Đang truyền',
-    paused: 'Tạm dừng',
-    done: tx.storageMode === 'fs-access' && tx.direction === 'receive' ? 'Đã ghi ra đĩa' : 'Hoàn tất',
-    cancelled: 'Đã hủy',
-    error: 'Lỗi truyền',
-  };
-  infoSpan.textContent = `${formatBytes(tx.transferred)} / ${formatBytes(tx.size)} · ${statusLabels[tx.status] || tx.status}${speedText}${etaText}`;
+  infoSpan.textContent = formatTransferInfoText(tx);
+  row._infoEl = infoSpan;
 
   const actions = document.createElement('div');
   actions.className = 'row-gap';

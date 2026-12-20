@@ -101,11 +101,20 @@ class WorkerHashBridge {
     }
   }
 
-  update(id, uint8OrBuffer) {
+  update(id, uint8OrBuffer, transferOwnership = false) {
     if (this.worker) {
-      // Tạo bản copy nhẹ để postMessage không làm mất quyền đọc buffer đang gửi qua WebRTC
-      const copy = new Uint8Array(uint8OrBuffer);
-      this.worker.postMessage({ cmd: 'update', id, data: copy }, [copy.buffer]);
+      if (
+        transferOwnership &&
+        uint8OrBuffer instanceof Uint8Array &&
+        uint8OrBuffer.byteOffset === 0 &&
+        uint8OrBuffer.byteLength === uint8OrBuffer.buffer.byteLength
+      ) {
+        this.worker.postMessage({ cmd: 'update', id, data: uint8OrBuffer }, [uint8OrBuffer.buffer]);
+      } else {
+        // Tạo bản copy nhẹ để postMessage không làm mất quyền đọc buffer đang gửi qua WebRTC
+        const copy = new Uint8Array(uint8OrBuffer);
+        this.worker.postMessage({ cmd: 'update', id, data: copy }, [copy.buffer]);
+      }
     } else {
       const s = this.fallback.get(id);
       if (s) s.update(uint8OrBuffer);
@@ -149,6 +158,7 @@ export class FileTransferManager {
 
     /** @type {(RTCDataChannel | null)[]} */
     this.channels = [];
+    this.activeChunkSize = TRANSFER_CONFIG.CHUNK_SIZE;
     this.hashBridge = new WorkerHashBridge();
     this.sendQueue = [];
     this.isSending = false;
@@ -167,8 +177,18 @@ export class FileTransferManager {
     this.wakeLock = null;
   }
 
-  setChannels(channels) {
+  setChannels(channels, opts = {}) {
     this.channels = (channels || []).filter(Boolean);
+    const minChunk = TRANSFER_CONFIG.MIN_CHUNK_SIZE || 16 * 1024;
+    const defaultChunk = TRANSFER_CONFIG.CHUNK_SIZE || 64 * 1024;
+    if (opts.isRelay) {
+      this.activeChunkSize = TRANSFER_CONFIG.RELAY_CHUNK_SIZE || minChunk;
+    } else if (Number.isFinite(opts.maxMessageSize) && opts.maxMessageSize > 64) {
+      const safeCap = Math.floor((opts.maxMessageSize - 64) / 1024) * 1024;
+      this.activeChunkSize = Math.max(minChunk, Math.min(defaultChunk, safeCap));
+    } else {
+      this.activeChunkSize = defaultChunk;
+    }
     for (const ch of this.channels) {
       ch.bufferedAmountLowThreshold = TRANSFER_CONFIG.BUFFERED_LOW_THRESHOLD;
     }
@@ -365,7 +385,7 @@ export class FileTransferManager {
           clearTimeout(timer);
           resolve();
         };
-        const timer = setTimeout(finish, 40);
+        const timer = setTimeout(finish, 15);
         for (const l of lanes) {
           l.addEventListener('bufferedamountlow', finish);
           l.addEventListener('close', finish);
@@ -449,7 +469,7 @@ export class FileTransferManager {
         mime: item.mime,
       });
 
-      const chunkSize = TRANSFER_CONFIG.CHUNK_SIZE;
+      const chunkSize = this.activeChunkSize || TRANSFER_CONFIG.CHUNK_SIZE;
       const slabSize = TRANSFER_CONFIG.SLAB_SIZE;
       let offset = 0;
       let chunkIndex = 0;
@@ -458,16 +478,23 @@ export class FileTransferManager {
       let lastSampleBytes = 0;
       let lastSampleTs = startTs;
 
+      // Double-buffering: đọc trước khối 4 MB kế tiếp song song với lúc 4 lane đang đẩy dữ liệu
+      let nextSlabPromise =
+        item.size > 0 ? item.file.slice(0, Math.min(slabSize, item.size)).arrayBuffer() : null;
+
       while (offset < item.size) {
         await this._waitIfPaused(item);
         if (item.cancelled || !this.isReady()) break;
 
-        // Đọc cả khối 1MB vào RAM một lần duy nhất → cắt thành 64 chunk 16KB
-        const slabSlice = item.file.slice(offset, offset + slabSize);
-        const slabBuf = await slabSlice.arrayBuffer();
+        const slabBuf = await nextSlabPromise;
         const slabBytes = new Uint8Array(slabBuf);
+        const nextOffset = offset + slabBytes.length;
+        nextSlabPromise =
+          nextOffset < item.size
+            ? item.file.slice(nextOffset, Math.min(nextOffset + slabSize, item.size)).arrayBuffer()
+            : null;
 
-        // Băm SHA-256 nguyên khối 1MB trong Web Worker song song với luồng gửi WebRTC
+        // Băm SHA-256 nguyên khối 4 MB trong Web Worker song song với luồng gửi WebRTC
         this.hashBridge.update(item.id, slabBytes);
 
         let slabPos = 0;
@@ -478,7 +505,7 @@ export class FileTransferManager {
           const end = Math.min(slabPos + chunkSize, slabBytes.length);
           const payload = slabBytes.subarray(slabPos, end);
 
-          // Đóng gói frame: [4B fileSeq][4B chunkIndex][payload <= 16KB]
+          // Đóng gói frame: [4B fileSeq][4B chunkIndex][payload <= 64KB]
           const frame = new Uint8Array(8 + payload.length);
           const view = new DataView(frame.buffer);
           view.setUint32(0, item.fileSeq, false);
@@ -492,21 +519,23 @@ export class FileTransferManager {
           offset += payload.length;
           item.transferred = offset;
 
-          const now = performance.now();
-          if (now - lastUiTs >= 100 || offset >= item.size) {
-            lastUiTs = now;
-            const elapsed = Math.max(0.05, (now - startTs) / 1000);
-            const speedBps = offset / elapsed;
-            item.speedBps = speedBps;
-            item.pct = item.size > 0 ? Math.min(100, Math.round((offset / item.size) * 100)) : 100;
-            item.etaSec = speedBps > 0 ? (item.size - offset) / speedBps : null;
-            this._emit(item);
+          if ((chunkIndex & 7) === 0 || offset >= item.size) {
+            const now = performance.now();
+            if (now - lastUiTs >= 100 || offset >= item.size) {
+              lastUiTs = now;
+              const elapsed = Math.max(0.05, (now - startTs) / 1000);
+              const speedBps = offset / elapsed;
+              item.speedBps = speedBps;
+              item.pct = item.size > 0 ? Math.min(100, Math.round((offset / item.size) * 100)) : 100;
+              item.etaSec = speedBps > 0 ? (item.size - offset) / speedBps : null;
+              this._emit(item);
 
-            const dt = (now - lastSampleTs) / 1000;
-            if (dt >= 0.25) {
-              this.onThroughputSample((offset - lastSampleBytes) / dt);
-              lastSampleBytes = offset;
-              lastSampleTs = now;
+              const dt = (now - lastSampleTs) / 1000;
+              if (dt >= 0.25) {
+                this.onThroughputSample((offset - lastSampleBytes) / dt);
+                lastSampleBytes = offset;
+                lastSampleTs = now;
+              }
             }
           }
         }
@@ -592,8 +621,17 @@ export class FileTransferManager {
       if (item.cancelled) return;
 
       item.pendingChunks.set(chunkIndex, payload);
-      item.writeChain = item.writeChain.then(() => this._drainOrderedChunks(item));
+      this._scheduleDrain(item);
     }
+  }
+
+  _scheduleDrain(item) {
+    if (item.drainScheduled || item.cancelled) return;
+    item.drainScheduled = true;
+    item.writeChain = item.writeChain.then(async () => {
+      item.drainScheduled = false;
+      await this._drainOrderedChunks(item);
+    });
   }
 
   _handleControlMessage(msg) {
@@ -624,6 +662,7 @@ export class FileTransferManager {
         storageMode: this.saveDirHandle ? 'fs-access' : 'blob',
         expectedChunkIndex: 0,
         pendingChunks: new Map(),
+        drainScheduled: false,
         doneMeta: null,
         finalizing: false,
         finalizeWatchdog: null,
@@ -668,7 +707,7 @@ export class FileTransferManager {
       }
 
       if (item.pendingChunks.size > 0) {
-        item.writeChain = item.writeChain.then(() => this._drainOrderedChunks(item));
+        this._scheduleDrain(item);
       }
 
       this._emit(item);
@@ -749,23 +788,61 @@ export class FileTransferManager {
   }
 
   /**
-   * Ghi tuần tự các chunk đúng thứ tự `expectedChunkIndex` (gom từ 4 lane song song)
+   * Ghi tuần tự các chunk đúng thứ tự `expectedChunkIndex`, gộp theo mẻ <= 1MB
+   * để giảm tối đa số lần ghi đĩa & IPC sang Web Worker SHA-256.
    */
   async _drainOrderedChunks(item) {
+    const MAX_COALESCE_BYTES = 1024 * 1024;
     while (!item.cancelled && item.pendingChunks.has(item.expectedChunkIndex)) {
-      const payload = item.pendingChunks.get(item.expectedChunkIndex);
-      item.pendingChunks.delete(item.expectedChunkIndex);
-      item.expectedChunkIndex += 1;
+      const batch = [];
+      let batchBytes = 0;
 
-      this.hashBridge.update(item.id, payload);
-
-      if (item.writable) {
-        await item.writable.write(payload);
-      } else if (item.chunks) {
-        item.chunks.push(payload);
+      while (
+        !item.cancelled &&
+        item.pendingChunks.has(item.expectedChunkIndex) &&
+        batchBytes < MAX_COALESCE_BYTES
+      ) {
+        const payload = item.pendingChunks.get(item.expectedChunkIndex);
+        item.pendingChunks.delete(item.expectedChunkIndex);
+        item.expectedChunkIndex += 1;
+        batch.push(payload);
+        batchBytes += payload.byteLength;
       }
 
-      item.transferred += payload.byteLength;
+      if (!batch.length) break;
+
+      if (item.writable) {
+        if (batch.length === 1) {
+          this.hashBridge.update(item.id, batch[0]);
+          await item.writable.write(batch[0]);
+        } else {
+          const merged = new Uint8Array(batchBytes);
+          let pos = 0;
+          for (let i = 0; i < batch.length; i++) {
+            merged.set(batch[i], pos);
+            pos += batch[i].byteLength;
+          }
+          this.hashBridge.update(item.id, merged);
+          await item.writable.write(merged);
+        }
+      } else if (item.chunks) {
+        if (batch.length === 1) {
+          this.hashBridge.update(item.id, batch[0]);
+          item.chunks.push(batch[0]);
+        } else {
+          const hashBuf = new Uint8Array(batchBytes);
+          let pos = 0;
+          for (let i = 0; i < batch.length; i++) {
+            const p = batch[i];
+            item.chunks.push(p);
+            hashBuf.set(p, pos);
+            pos += p.byteLength;
+          }
+          this.hashBridge.update(item.id, hashBuf, true);
+        }
+      }
+
+      item.transferred += batchBytes;
       const now = performance.now();
       if (now - item.lastUiTs >= 100 || item.transferred >= item.size) {
         item.lastUiTs = now;

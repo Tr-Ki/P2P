@@ -34,16 +34,19 @@ export const ICE_CONFIG = {
 };
 
 export const TRANSFER_CONFIG = {
-  // Kích thước mỗi mảnh gửi qua WebRTC DataChannel: 16 KB (tối ưu cho SCTP MTU)
-  CHUNK_SIZE: 16 * 1024,
-  // Đọc trước từ ổ đĩa theo khối 1 MB (64 chunks) để giảm 64x overhead File.slice()
-  SLAB_SIZE: 1024 * 1024,
+  // Kích thước mảnh mặc định cho WebRTC DataChannel: 64 KB (tự hạ về 16 KB nếu SCTP maxMessageSize nhỏ hơn)
+  CHUNK_SIZE: 64 * 1024,
+  MIN_CHUNK_SIZE: 16 * 1024,
+  // Kích thước mảnh riêng cho kênh dự phòng Tier-3 E2E WSS Relay (an toàn với giới hạn gói MQTT)
+  RELAY_CHUNK_SIZE: 16 * 1024,
+  // Đọc trước từ ổ đĩa theo khối 4 MB kết hợp double-buffering (đọc gối đầu song song với mạng)
+  SLAB_SIZE: 4 * 1024 * 1024,
   // Số lượng DataChannel song song cho luồng truyền file (multi-lane pipelining)
   DATA_LANES: 4,
-  // Ngưỡng trần bộ đệm gửi mỗi lane (backpressure ceiling): 1.5 MB
-  MAX_BUFFERED_AMOUNT: 1536 * 1024,
-  // Ngưỡng kích hoạt sự kiện bufferedamountlow để giữ ống truyền luôn đầy: 256 KB
-  BUFFERED_LOW_THRESHOLD: 256 * 1024,
+  // Ngưỡng trần bộ đệm gửi mỗi lane (backpressure ceiling): 2 MB x 4 lanes = 8 MB cửa sổ bay
+  MAX_BUFFERED_AMOUNT: 2 * 1024 * 1024,
+  // Ngưỡng kích hoạt sự kiện bufferedamountlow để giữ ống truyền luôn bão hòa: 1 MB
+  BUFFERED_LOW_THRESHOLD: 1024 * 1024,
   // Tiền tố kênh truyền file song song & kênh chat tách biệt
   FILES_CHANNEL_PREFIX: 'peerdrop-files-',
   CHAT_CHANNEL_LABEL: 'peerdrop-chat',

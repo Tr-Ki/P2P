@@ -277,6 +277,11 @@ export class PeerDropWebRTC {
     return this.fileChannels.some((c) => c && c.readyState === 'open');
   }
 
+  getMaxMessageSize() {
+    const raw = this.pc?.sctp?.maxMessageSize;
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  }
+
   _bindFileChannel(ch, lane) {
     ch.binaryType = 'arraybuffer';
     ch.bufferedAmountLowThreshold = TRANSFER_CONFIG.BUFFERED_LOW_THRESHOLD;
