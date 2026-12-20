@@ -30,7 +30,7 @@
 - **Giao diện Aurora Glassmorphism & Mobile-First**:
   - Giao diện sáng **Aurora Glassmorphism** rực rỡ mặc định + chế độ chuyển 1 chạm **Nebula Tối**, hiệu ứng spotlight kính theo con trỏ, tôn trọng `prefers-reduced-motion`.
   - **Tối ưu thao tác trên điện thoại**: mở link trên điện thoại hiển thị ngay phần **Tạo phòng mới / Vào phòng có sẵn / Quét QR Camera** ở trên cùng màn hình để ghép đôi tức thì.
-  - **Radar thiết bị cùng mạng Wi-Fi** (khi chạy local Node.js): phát hiện thiết bị cùng mạng để kết nối 1 chạm.
+  - **Radar tự tìm & quét thiết bị cùng mạng Wi-Fi (hoạt động cả trên Vercel lẫn Local Node.js)**: tự động phát hiện thiết bị mở PeerDrop trên cùng Wi-Fi (băm ẩn danh IP bằng SHA-256 + mã hóa AES-256-GCM, không lộ IP), có nút **Quét Wi-Fi** thủ công và ghép đôi 1 chạm không cần nhập mã hay quét QR.
   - **Cài như App trên điện thoại (PWA + Share Target + Wake Lock)**: hỗ trợ cài lên màn hình chính iOS/Android, nhận nội dung qua **Android Web Share Target**, giữ màn hình sáng khi đang truyền file lớn.
 
 ---

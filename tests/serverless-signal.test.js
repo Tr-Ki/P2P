@@ -172,3 +172,115 @@ test('ServerlessSignalClient completes host-guest pairing and rejects 3rd peer',
   guest._teardownSocket();
   intruder._teardownSocket();
 });
+
+test('ServerlessSignalClient discovers peers on same Wi-Fi via encrypted Radar, isolates other Wi-Fi, and pairs in 1 tap', async () => {
+  const subs = new Map();
+  class MockRadarMqttWs {
+    constructor() {
+      this.readyState = 0;
+      this.topics = new Set();
+      setTimeout(() => {
+        this.readyState = 1;
+        this.onopen?.();
+      }, 5);
+    }
+    send(data) {
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+      const packetType = (bytes[0] >> 4) & 0x0f;
+      if (packetType === 1) {
+        this._emit(new Uint8Array([0x20, 0x02, 0x00, 0x00]));
+      } else if (packetType === 8) {
+        let idx = 1;
+        while ((bytes[idx] & 128) !== 0) idx++;
+        idx++;
+        const pidHi = bytes[idx++];
+        const pidLo = bytes[idx++];
+        const tLen = (bytes[idx] << 8) | bytes[idx + 1];
+        idx += 2;
+        const topic = new TextDecoder().decode(bytes.subarray(idx, idx + tLen));
+        this.topics.add(topic);
+        if (!subs.has(topic)) subs.set(topic, new Set());
+        subs.get(topic).add(this);
+        this._emit(new Uint8Array([0x90, 0x03, pidHi, pidLo, 0x00]));
+      } else if (packetType === 3) {
+        let idx = 1;
+        while ((bytes[idx] & 128) !== 0) idx++;
+        idx++;
+        const tLen = (bytes[idx] << 8) | bytes[idx + 1];
+        idx += 2;
+        const topic = new TextDecoder().decode(bytes.subarray(idx, idx + tLen));
+        const payload = bytes.subarray(idx + tLen);
+        const outPkt = buildPublishPacket(topic, payload);
+        for (const client of subs.get(topic) || []) {
+          client._emit(outPkt);
+        }
+      }
+    }
+    _emit(uint8) {
+      queueMicrotask(() => {
+        this.onmessage?.({ data: uint8.slice().buffer });
+      });
+    }
+    close() {
+      this.readyState = 3;
+      for (const topic of this.topics) subs.get(topic)?.delete(this);
+      this.onclose?.();
+    }
+  }
+
+  const laptopEvents = [];
+  const phoneEvents = [];
+  const otherWifiEvents = [];
+
+  const laptop = new ServerlessSignalClient({
+    brokers: ['wss://mock.local/mqtt'],
+    WebSocketImpl: MockRadarMqttWs,
+    crypto: webcrypto,
+    ipResolver: async () => '203.0.113.42',
+    onMessage: (m) => laptopEvents.push(m),
+  });
+  const phone = new ServerlessSignalClient({
+    brokers: ['wss://mock.local/mqtt'],
+    WebSocketImpl: MockRadarMqttWs,
+    crypto: webcrypto,
+    ipResolver: async () => '203.0.113.42',
+    onMessage: (m) => phoneEvents.push(m),
+  });
+  const otherWifi = new ServerlessSignalClient({
+    brokers: ['wss://mock.local/mqtt'],
+    WebSocketImpl: MockRadarMqttWs,
+    crypto: webcrypto,
+    ipResolver: async () => '198.51.100.99',
+    onMessage: (m) => otherWifiEvents.push(m),
+  });
+
+  await laptop.startNearbyRadar({ name: 'Laptop Của Tôi', deviceType: 'desktop' });
+  await phone.startNearbyRadar({ name: 'iPhone 16', deviceType: 'mobile' });
+  await otherWifi.startNearbyRadar({ name: 'Máy Wi-Fi Khác', deviceType: 'desktop' });
+  await new Promise((r) => setTimeout(r, 90));
+
+  const laptopLatestNearby = [...laptopEvents].reverse().find((e) => e.type === 'nearby_peers');
+  const phoneLatestNearby = [...phoneEvents].reverse().find((e) => e.type === 'nearby_peers');
+  const otherLatestNearby = [...otherWifiEvents].reverse().find((e) => e.type === 'nearby_peers');
+
+  assert.equal(laptopLatestNearby.peers.length, 1);
+  assert.equal(laptopLatestNearby.peers[0].name, 'iPhone 16');
+  assert.equal(phoneLatestNearby.peers.length, 1);
+  assert.equal(phoneLatestNearby.peers[0].name, 'Laptop Của Tôi');
+  assert.equal(otherLatestNearby.peers.length, 0);
+
+  // 1-tap connect from Laptop -> iPhone
+  const invited = await laptop.connectNearbyPeer(phone.peerId, 'Laptop Của Tôi');
+  assert.equal(invited, true);
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.ok(laptopEvents.some((e) => e.type === 'peer_joined' && e.peerName === 'iPhone 16'));
+  assert.ok(phoneEvents.some((e) => e.type === 'room_joined' && e.peerName === 'Laptop Của Tôi'));
+
+  laptop.stopNearbyRadar();
+  phone.stopNearbyRadar();
+  otherWifi.stopNearbyRadar();
+  laptop._teardownSocket();
+  phone._teardownSocket();
+  otherWifi._teardownSocket();
+});

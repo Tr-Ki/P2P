@@ -173,14 +173,20 @@ function getDeviceName(fallback) {
   return $('deviceNameInput').value.trim() || fallback;
 }
 
-function sendPresenceUpdate() {
+function sendPresenceUpdate(busy = false) {
+  const name = getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính');
+  const deviceType = detectDeviceType();
+  if (signalingMode === 'serverless' && serverlessClient) {
+    serverlessClient.updatePresence({ name, deviceType, busy }).catch(() => {});
+    return;
+  }
   if (ws && ws.readyState === 1) {
     ws.send(
       JSON.stringify({
         type: 'set_presence',
-        name: getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính'),
-        deviceType: detectDeviceType(),
-        discoverable: true,
+        name,
+        deviceType,
+        discoverable: !busy,
       })
     );
   }
@@ -208,6 +214,7 @@ function showConnectedWorkspace(peerName) {
   $('pairingScreen').classList.add('hidden');
   $('connectedScreen').classList.remove('hidden');
   $('remotePeerName').textContent = peerName || 'Thiết bị đối tác';
+  sendPresenceUpdate(true);
 }
 
 function showPairingScreen() {
@@ -229,7 +236,7 @@ function showPairingScreen() {
   activeRoomCode = '';
   relayBridge.deactivate();
   chatManager.reset();
-  sendPresenceUpdate();
+  sendPresenceUpdate(false);
 }
 
 // ==================== MANAGERS (WEBRTC + TRANSFER + CHAT) ====================
@@ -406,13 +413,19 @@ function renderNearbyPeers(peers) {
     action.textContent = 'Kết nối →';
 
     btn.append(icon, name, action);
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
+      const myName = getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính');
+      if (signalingMode === 'serverless' && serverlessClient) {
+        showToast(`Đang gửi lời mời kết nối tới "${p.name}"...`);
+        await serverlessClient.connectNearbyPeer(p.peerId, myName);
+        return;
+      }
       if (ws && ws.readyState === 1) {
         ws.send(
           JSON.stringify({
             type: 'nearby_connect',
             targetPeerId: p.peerId,
-            name: getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính'),
+            name: myName,
           })
         );
       }
@@ -462,7 +475,7 @@ async function initServerlessSignaling() {
   const hint = $('nearbyHintText');
   if (hint && !$('nearbyPeersList').children.length) {
     hint.textContent =
-      'Radar tự tìm cùng Wi-Fi cần Node.js local (npm start). Trên Vercel, tạo mã phòng & QR hoạt động trực tiếp qua Signaling Serverless mã hóa AES-256-GCM.';
+      'Đang tự động quét thiết bị mở PeerDrop trên cùng mạng Wi-Fi (mã hóa ẩn danh SHA-256)...';
   }
 
   if (!serverlessClient) {
@@ -477,6 +490,49 @@ async function initServerlessSignaling() {
   const ok = await serverlessClient.connect();
   if (ok) {
     handleUrlDeepLinks();
+    const myName = getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính');
+    serverlessClient
+      .startNearbyRadar({
+        name: myName,
+        deviceType: detectDeviceType(),
+        busy: !$('connectedScreen').classList.contains('hidden'),
+      })
+      .catch(() => {});
+  }
+}
+
+async function triggerNearbyRescan() {
+  const btn = $('rescanRadarBtn');
+  const hint = $('nearbyHintText');
+  if (btn) {
+    btn.classList.add('scanning');
+    btn.disabled = true;
+  }
+  if (hint) {
+    hint.textContent = 'Đang phát sóng quét các thiết bị PeerDrop trên cùng mạng Wi-Fi...';
+  }
+  try {
+    const myName = getDeviceName(detectDeviceType() === 'mobile' ? 'Điện thoại' : 'Máy tính');
+    if (signalingMode === 'serverless' && serverlessClient) {
+      await serverlessClient.rescanNearby({
+        name: myName,
+        deviceType: detectDeviceType(),
+        busy: !$('connectedScreen').classList.contains('hidden'),
+      });
+    } else {
+      sendPresenceUpdate(false);
+    }
+  } finally {
+    setTimeout(() => {
+      if (btn) {
+        btn.classList.remove('scanning');
+        btn.disabled = false;
+      }
+      if (hint && !$('nearbyPeersList').children.length) {
+        hint.textContent =
+          'Chưa phát hiện thiết bị khác mở PeerDrop trên cùng mạng Wi-Fi. Bấm "Quét Wi-Fi" lại hoặc dùng mã 6 ký tự / QR.';
+      }
+    }, 900);
   }
 }
 
@@ -1029,7 +1085,13 @@ function prependQuickTextItem(item) {
 
 // ==================== EVENT BINDINGS ====================
 function bindEvents() {
-  $('deviceNameInput').addEventListener('change', sendPresenceUpdate);
+  $('deviceNameInput').addEventListener('change', () => sendPresenceUpdate(false));
+  $('rescanRadarBtn')?.addEventListener('click', () => {
+    void triggerNearbyRescan();
+  });
+  window.addEventListener('pagehide', () => {
+    serverlessClient?.stopNearbyRadar();
+  });
 
   $('tabSignalingMode').addEventListener('click', () => {
     $('tabSignalingMode').classList.add('active');

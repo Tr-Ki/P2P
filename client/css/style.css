@@ -732,6 +732,18 @@ label.field-label {
   gap: 10px;
 }
 
+.radar-scan-btn {
+  flex-shrink: 0;
+}
+
+.radar-scan-btn.scanning .radar-scan-svg {
+  animation: radar-spin 750ms linear infinite;
+}
+
+@keyframes radar-spin {
+  to { transform: rotate(360deg); }
+}
+
 .radar-pulse-wrap {
   display: inline-flex;
   align-items: center;

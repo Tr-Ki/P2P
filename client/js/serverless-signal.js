@@ -11,6 +11,131 @@ const DEFAULT_BROKERS = [
   'wss://broker.hivemq.com:8884/mqtt',
 ];
 const ROOM_TTL_MS = 10 * 60 * 1000;
+const RADAR_HEARTBEAT_MS = 4500;
+const RADAR_PEER_TTL_MS = 13500;
+const IPV4_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+function isPrivateIpv4(ip) {
+  return (
+    ip.startsWith('10.') ||
+    ip.startsWith('127.') ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip) ||
+    ip === '0.0.0.0'
+  );
+}
+
+function discoverIpViaStun(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    if (typeof RTCPeerConnection === 'undefined') {
+      resolve('');
+      return;
+    }
+    let settled = false;
+    let fallbackIp = '';
+    let pc = null;
+    const finish = (ip) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { pc?.close(); } catch {}
+      resolve(ip || fallbackIp || '');
+    };
+    const timer = setTimeout(() => finish(''), timeoutMs);
+    try {
+      pc = new RTCPeerConnection({
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun.cloudflare.com:3478' },
+        ],
+      });
+      pc.createDataChannel('pd-radar-probe');
+      pc.onicecandidate = (ev) => {
+        const cand = ev.candidate;
+        if (!cand) {
+          finish('');
+          return;
+        }
+        const raw = cand.candidate || '';
+        const isSrflx = cand.type === 'srflx' || raw.includes(' typ srflx');
+        if (!isSrflx) return;
+        const addr = cand.address || raw.split(/\s+/)[4] || '';
+        if (!addr || addr.endsWith('.local')) return;
+        if (IPV4_REGEX.test(addr) && !isPrivateIpv4(addr)) {
+          finish(addr);
+        } else if (!fallbackIp && addr.includes(':')) {
+          fallbackIp = addr;
+        }
+      };
+      pc.createOffer()
+        .then((offer) => pc.setLocalDescription(offer))
+        .catch(() => finish(''));
+    } catch {
+      finish('');
+    }
+  });
+}
+
+async function discoverIpViaHttp(timeoutMs = 2200) {
+  if (typeof fetch !== 'function') return '';
+  const endpoints = [
+    'https://api.ipify.org?format=json',
+    'https://api.seeip.org/jsonip',
+  ];
+  for (const url of endpoints) {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = setTimeout(() => ctrl?.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: ctrl?.signal, cache: 'no-store' });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const ip = String(data?.ip || '').trim();
+      if (ip && !ip.endsWith('.local')) return ip;
+    } catch {
+      // Thử endpoint dự phòng
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return '';
+}
+
+/**
+ * Xác định IP công cộng của bộ định tuyến Wi-Fi để ghép nhóm các thiết bị cùng mạng Wi-Fi.
+ * IP chỉ được băm cục bộ bằng SHA-256 (không bao giờ gửi dạng rõ lên broker).
+ */
+export async function discoverPublicIp(timeoutMs = 2500) {
+  const stunPromise = discoverIpViaStun(timeoutMs);
+  const httpPromise = discoverIpViaHttp(timeoutMs);
+  const [stunIp, httpIp] = await Promise.all([stunPromise, httpPromise]);
+  if (httpIp && IPV4_REGEX.test(httpIp) && !isPrivateIpv4(httpIp)) return httpIp;
+  if (stunIp && IPV4_REGEX.test(stunIp) && !isPrivateIpv4(stunIp)) return stunIp;
+  return httpIp || stunIp || '';
+}
+
+export async function deriveRadarChannel(publicIp, cryptoImpl = globalThis.crypto) {
+  const normalized = String(publicIp || '').trim().toLowerCase();
+  const topicDigest = await cryptoImpl.subtle.digest(
+    'SHA-256',
+    textEncoder.encode(`peerdrop:lan-topic:v1:${normalized}`)
+  );
+  const topic = `peerdrop/lan/v1/${toHex(new Uint8Array(topicDigest)).slice(0, 24)}`;
+
+  const keyDigest = await cryptoImpl.subtle.digest(
+    'SHA-256',
+    textEncoder.encode(`peerdrop:lan-aes:v1:${normalized}`)
+  );
+  const key = await cryptoImpl.subtle.importKey(
+    'raw',
+    keyDigest,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+
+  return { ip: normalized, topic, key };
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -249,6 +374,7 @@ export class ServerlessSignalClient {
     this.crypto = options.crypto || globalThis.crypto;
     this.onStatusChange = options.onStatusChange || (() => {});
     this.onMessage = options.onMessage || (() => {});
+    this.ipResolver = options.ipResolver || discoverPublicIp;
 
     this.peerId = `p_${Math.random().toString(36).slice(2, 10)}`;
     this.ws = null;
@@ -262,6 +388,13 @@ export class ServerlessSignalClient {
     this.pendingSubacks = new Map();
     this.closedIntentionally = false;
     this._rxQueue = Promise.resolve();
+
+    // Same-Wi-Fi Encrypted Radar state
+    this.radar = null;
+    this.radarProfile = { name: 'Thiết bị PeerDrop', deviceType: 'desktop', busy: false };
+    this.nearbyPeers = new Map();
+    this.radarHeartbeatTimer = null;
+    this.radarPruneTimer = null;
 
     this.resetRoomState();
   }
@@ -366,6 +499,11 @@ export class ServerlessSignalClient {
               if (ok && this.room) {
                 this._subscribeTopic(this.room.topic).catch(() => {});
               }
+              if (ok && this.radar) {
+                this._subscribeTopic(this.radar.topic)
+                  .then(() => this._publishRadar({ kind: 'radar_scan', ...this.radarProfile }))
+                  .catch(() => {});
+              }
             });
           }, 2000);
         }
@@ -468,6 +606,141 @@ export class ServerlessSignalClient {
     this.ws.send(buildPublishPacket(this.room.topic, textEncoder.encode(jsonEnvelope)));
   }
 
+  async _publishRadar(obj) {
+    if (!this.radar || !this.ws || this.ws.readyState !== 1) return;
+    const jsonEnvelope = await encryptEnvelope(this.radar.key, {
+      ...obj,
+      from: this.peerId,
+      ts: Date.now(),
+    }, this.crypto);
+    this.ws.send(buildPublishPacket(this.radar.topic, textEncoder.encode(jsonEnvelope)));
+  }
+
+  _emitNearbyPeers() {
+    const now = Date.now();
+    for (const [pid, info] of this.nearbyPeers.entries()) {
+      if (now - info.lastSeen > RADAR_PEER_TTL_MS || info.busy) {
+        this.nearbyPeers.delete(pid);
+      }
+    }
+    const peers = Array.from(this.nearbyPeers.values())
+      .map((p) => ({
+        peerId: p.peerId,
+        name: p.name,
+        deviceType: p.deviceType,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    this.onMessage({ type: 'nearby_peers', peers, mode: 'serverless' });
+  }
+
+  async startNearbyRadar(profile = {}) {
+    this.radarProfile = {
+      name: String(profile.name || this.radarProfile.name || 'Thiết bị PeerDrop').slice(0, 40),
+      deviceType: profile.deviceType === 'mobile' ? 'mobile' : 'desktop',
+      busy: Boolean(profile.busy),
+    };
+    const ok = await this.connect();
+    if (!ok) return false;
+
+    const ip = await this.ipResolver();
+    if (!ip) {
+      this._emitNearbyPeers();
+      return false;
+    }
+
+    const changedNetwork = !this.radar || this.radar.ip !== ip.trim().toLowerCase();
+    if (changedNetwork) {
+      this.nearbyPeers.clear();
+      this.radar = await deriveRadarChannel(ip, this.crypto);
+    }
+
+    await this._subscribeTopic(this.radar.topic);
+
+    clearInterval(this.radarHeartbeatTimer);
+    clearInterval(this.radarPruneTimer);
+    this.radarHeartbeatTimer = setInterval(() => {
+      if (this.radar && this.connected) {
+        this._publishRadar({
+          kind: 'presence',
+          name: this.radarProfile.name,
+          deviceType: this.radarProfile.deviceType,
+          busy: Boolean(this.radarProfile.busy || this.joined),
+        }).catch(() => {});
+      }
+    }, RADAR_HEARTBEAT_MS);
+    this.radarPruneTimer = setInterval(() => {
+      const before = this.nearbyPeers.size;
+      const now = Date.now();
+      for (const [pid, info] of this.nearbyPeers.entries()) {
+        if (now - info.lastSeen > RADAR_PEER_TTL_MS) {
+          this.nearbyPeers.delete(pid);
+        }
+      }
+      if (this.nearbyPeers.size !== before) {
+        this._emitNearbyPeers();
+      }
+    }, 3500);
+
+    await this._publishRadar({
+      kind: 'radar_scan',
+      name: this.radarProfile.name,
+      deviceType: this.radarProfile.deviceType,
+      busy: Boolean(this.radarProfile.busy || this.joined),
+    });
+    this._emitNearbyPeers();
+    return true;
+  }
+
+  async rescanNearby(profile = {}) {
+    return await this.startNearbyRadar(profile);
+  }
+
+  async updatePresence(profile = {}) {
+    if (profile.name !== undefined) {
+      this.radarProfile.name = String(profile.name || 'Thiết bị PeerDrop').slice(0, 40);
+    }
+    if (profile.deviceType !== undefined) {
+      this.radarProfile.deviceType = profile.deviceType === 'mobile' ? 'mobile' : 'desktop';
+    }
+    if (profile.busy !== undefined) {
+      this.radarProfile.busy = Boolean(profile.busy);
+    }
+    if (this.radar && this.connected) {
+      await this._publishRadar({
+        kind: 'presence',
+        name: this.radarProfile.name,
+        deviceType: this.radarProfile.deviceType,
+        busy: Boolean(this.radarProfile.busy || this.joined),
+      }).catch(() => {});
+    }
+  }
+
+  async connectNearbyPeer(targetPeerId, name) {
+    if (!targetPeerId || !this.radar) return false;
+    const hostName = String(name || this.radarProfile.name || 'Thiết bị gửi').slice(0, 40);
+    await this.createRoom(hostName);
+    if (!this.room?.code) return false;
+    await this._publishRadar({
+      kind: 'nearby_invite',
+      target: targetPeerId,
+      code: this.room.code,
+      fromName: hostName,
+    });
+    return true;
+  }
+
+  stopNearbyRadar() {
+    clearInterval(this.radarHeartbeatTimer);
+    clearInterval(this.radarPruneTimer);
+    this.radarHeartbeatTimer = null;
+    this.radarPruneTimer = null;
+    if (this.radar && this.connected) {
+      this._publishRadar({ kind: 'presence_leave' }).catch(() => {});
+    }
+    this.nearbyPeers.clear();
+    this.radar = null;
+  }
+
   async createRoom(name) {
     const ok = await this.connect();
     if (!ok) {
@@ -564,7 +837,61 @@ export class ServerlessSignalClient {
     this.resetRoomState();
   }
 
+  async _handleRadarPublish(payloadBytes) {
+    if (!this.radar) return;
+    let msg;
+    try {
+      msg = await decryptEnvelope(this.radar.key, payloadBytes, this.crypto);
+    } catch {
+      return;
+    }
+    if (!msg || msg.from === this.peerId) return;
+
+    if (msg.kind === 'presence_leave') {
+      if (this.nearbyPeers.delete(msg.from)) {
+        this._emitNearbyPeers();
+      }
+      return;
+    }
+
+    if (msg.kind === 'presence' || msg.kind === 'radar_scan') {
+      if (msg.busy) {
+        this.nearbyPeers.delete(msg.from);
+      } else {
+        this.nearbyPeers.set(msg.from, {
+          peerId: msg.from,
+          name: String(msg.name || 'Thiết bị PeerDrop').slice(0, 40),
+          deviceType: msg.deviceType === 'mobile' ? 'mobile' : 'desktop',
+          busy: false,
+          lastSeen: Date.now(),
+        });
+      }
+      this._emitNearbyPeers();
+
+      if (msg.kind === 'radar_scan') {
+        await this._publishRadar({
+          kind: 'presence',
+          name: this.radarProfile.name,
+          deviceType: this.radarProfile.deviceType,
+          busy: Boolean(this.radarProfile.busy || this.joined),
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    if (msg.kind === 'nearby_invite' && msg.target === this.peerId) {
+      const code = String(msg.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (code.length === 6 && !this.room && !this.radarProfile.busy) {
+        await this.joinRoom(code, this.radarProfile.name);
+      }
+    }
+  }
+
   async _handlePublish(topic, payloadBytes) {
+    if (this.radar && topic === this.radar.topic) {
+      await this._handleRadarPublish(payloadBytes);
+      return;
+    }
     if (!this.room || topic !== this.room.topic) return;
     let msg;
     try {
