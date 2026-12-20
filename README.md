@@ -66,7 +66,7 @@ PeerDrop/
 │       ├── serverless-signal.js    # Signaling Serverless MQTT-over-WSS mã hóa AES-256-GCM
 │       ├── manual.js               # Chế độ không cần server (copy-paste / QR SDP)
 │       └── mime.js                 # Suy luận MIME chuẩn cho ảnh/video từ điện thoại
-└── tests/                          # 17 unit tests (phòng, signaling, relay, MIME, SHA-256, multi-file)
+└── tests/                          # 18 unit tests (phòng, signaling, Wi-Fi radar, relay, MIME, SHA-256, multi-file)
 ```
 
 ---
@@ -81,7 +81,7 @@ npm install && npm start
 
 Mở trình duyệt tại `http://localhost:3000`.
 
-Chạy toàn bộ bộ kiểm thử tự động (**17 unit tests**):
+Chạy toàn bộ bộ kiểm thử tự động (**18 unit tests**):
 
 ```bash
 npm test
