@@ -269,13 +269,36 @@ test('ServerlessSignalClient discovers peers on same Wi-Fi via encrypted Radar, 
   assert.equal(phoneLatestNearby.peers[0].name, 'Laptop Của Tôi');
   assert.equal(otherLatestNearby.peers.length, 0);
 
-  // 1-tap connect from Laptop -> iPhone
+  // Even if iPhone previously created an unjoined waiting room, it must STILL receive incoming Wi-Fi invite
+  await phone.createRoom('iPhone 16');
+
+  // 1-tap invite from Laptop -> iPhone
   const invited = await laptop.connectNearbyPeer(phone.peerId, 'Laptop Của Tôi');
   assert.equal(invited, true);
   await new Promise((r) => setTimeout(r, 120));
 
+  const incomingInvite = phoneEvents.find((e) => e.type === 'nearby_invite');
+  assert.ok(incomingInvite && incomingInvite.code.length === 6);
+  assert.equal(incomingInvite.fromName, 'Laptop Của Tôi');
+  assert.ok(laptopEvents.some((e) => e.type === 'nearby_invite_delivered' && e.peerName === 'iPhone 16'));
+
+  // iPhone accepts invite -> both enter P2P room cleanly
+  await phone.joinRoom(incomingInvite.code, 'iPhone 16');
+  await new Promise((r) => setTimeout(r, 120));
+
   assert.ok(laptopEvents.some((e) => e.type === 'peer_joined' && e.peerName === 'iPhone 16'));
   assert.ok(phoneEvents.some((e) => e.type === 'room_joined' && e.peerName === 'Laptop Của Tôi'));
+
+  // Also test decline flow cleanly
+  laptop.resetRoomState();
+  phone.resetRoomState();
+  await laptop.connectNearbyPeer(phone.peerId, 'Laptop Của Tôi');
+  await new Promise((r) => setTimeout(r, 80));
+  const secondInvite = [...phoneEvents].reverse().find((e) => e.type === 'nearby_invite');
+  assert.ok(secondInvite && secondInvite.code !== incomingInvite.code);
+  await phone.declineNearbyInvite(secondInvite.fromPeerId, secondInvite.code);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.ok(laptopEvents.some((e) => e.type === 'nearby_invite_declined' && e.peerName === 'iPhone 16'));
 
   laptop.stopNearbyRadar();
   phone.stopNearbyRadar();

@@ -395,6 +395,8 @@ export class ServerlessSignalClient {
     this.nearbyPeers = new Map();
     this.radarHeartbeatTimer = null;
     this.radarPruneTimer = null;
+    this.inviteRetryTimer = null;
+    this.seenInviteCodes = new Set();
 
     this.resetRoomState();
   }
@@ -403,9 +405,11 @@ export class ServerlessSignalClient {
     clearTimeout(this.joinTimeoutTimer);
     clearTimeout(this.joinAltBrokerTimer);
     clearInterval(this.joinRetryTimer);
+    clearInterval(this.inviteRetryTimer);
     this.joinTimeoutTimer = null;
     this.joinAltBrokerTimer = null;
     this.joinRetryTimer = null;
+    this.inviteRetryTimer = null;
     this.room = null;
     this.role = null;
     this.remotePeerId = null;
@@ -720,13 +724,40 @@ export class ServerlessSignalClient {
     const hostName = String(name || this.radarProfile.name || 'Thiết bị gửi').slice(0, 40);
     await this.createRoom(hostName);
     if (!this.room?.code) return false;
-    await this._publishRadar({
-      kind: 'nearby_invite',
-      target: targetPeerId,
-      code: this.room.code,
-      fromName: hostName,
-    });
+    const inviteCode = this.room.code;
+
+    const sendInvite = () => {
+      this._publishRadar({
+        kind: 'nearby_invite',
+        target: targetPeerId,
+        code: inviteCode,
+        fromName: hostName,
+      }).catch(() => {});
+    };
+
+    sendInvite();
+    let attempts = 1;
+    clearInterval(this.inviteRetryTimer);
+    this.inviteRetryTimer = setInterval(() => {
+      if (this.joined || !this.room || this.room.code !== inviteCode || attempts >= 10) {
+        clearInterval(this.inviteRetryTimer);
+        this.inviteRetryTimer = null;
+        return;
+      }
+      attempts += 1;
+      sendInvite();
+    }, 1200);
     return true;
+  }
+
+  async declineNearbyInvite(targetPeerId, code) {
+    if (!targetPeerId || !this.radar) return;
+    await this._publishRadar({
+      kind: 'nearby_invite_decline',
+      target: targetPeerId,
+      code: String(code || '').toUpperCase(),
+      fromName: this.radarProfile.name,
+    }).catch(() => {});
   }
 
   stopNearbyRadar() {
@@ -881,9 +912,53 @@ export class ServerlessSignalClient {
 
     if (msg.kind === 'nearby_invite' && msg.target === this.peerId) {
       const code = String(msg.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-      if (code.length === 6 && !this.room && !this.radarProfile.busy) {
-        await this.joinRoom(code, this.radarProfile.name);
+      if (code.length === 6 && !this.joined && !this.radarProfile.busy) {
+        // Luôn gửi xác nhận đã nhận lời mời để máy gửi dừng lặp lại
+        await this._publishRadar({
+          kind: 'nearby_invite_seen',
+          target: msg.from,
+          code,
+          fromName: this.radarProfile.name,
+        }).catch(() => {});
+
+        if (!this.seenInviteCodes.has(code)) {
+          this.seenInviteCodes.add(code);
+          if (this.seenInviteCodes.size > 30) {
+            const oldest = this.seenInviteCodes.values().next().value;
+            this.seenInviteCodes.delete(oldest);
+          }
+          this.onMessage({
+            type: 'nearby_invite',
+            code,
+            fromPeerId: msg.from,
+            fromName: String(msg.fromName || 'Thiết bị cùng Wi-Fi').slice(0, 40),
+          });
+        }
       }
+      return;
+    }
+
+    if (msg.kind === 'nearby_invite_seen' && msg.target === this.peerId) {
+      clearInterval(this.inviteRetryTimer);
+      this.inviteRetryTimer = null;
+      this.onMessage({
+        type: 'nearby_invite_delivered',
+        peerName: String(msg.fromName || 'Thiết bị kia').slice(0, 40),
+        code: String(msg.code || ''),
+      });
+      return;
+    }
+
+    if (msg.kind === 'nearby_invite_decline' && msg.target === this.peerId) {
+      clearInterval(this.inviteRetryTimer);
+      this.inviteRetryTimer = null;
+      if (!this.joined && this.room?.code === msg.code) {
+        this.resetRoomState();
+      }
+      this.onMessage({
+        type: 'nearby_invite_declined',
+        peerName: String(msg.fromName || 'Thiết bị kia').slice(0, 40),
+      });
     }
   }
 

@@ -160,6 +160,7 @@ let roomCountdownTimer = null;
 let manualModeActive = false;
 let qrScanner = null;
 let pendingSharedText = '';
+let pendingNearbyInvite = null;
 let urlLinksHandled = false;
 const initialParams = new URLSearchParams(location.search);
 const initialForceRelay = initialParams.get('forceRelay') === '1';
@@ -546,6 +547,34 @@ async function handleSignalingMessage(msg) {
 
   if (msg.type === 'nearby_peers') {
     renderNearbyPeers(msg.peers);
+    return;
+  }
+
+  if (msg.type === 'nearby_invite') {
+    pendingNearbyInvite = {
+      code: msg.code,
+      fromPeerId: msg.fromPeerId,
+      fromName: msg.fromName || 'Thiết bị cùng Wi-Fi',
+    };
+    $('nearbyInviteText').textContent = `"${pendingNearbyInvite.fromName}" muốn kết nối P2P trực tiếp với bạn (phòng ${pendingNearbyInvite.code}).`;
+    $('nearbyInviteModal').classList.remove('hidden');
+    if (typeof navigator.vibrate === 'function') {
+      try { navigator.vibrate(120); } catch {}
+    }
+    showToast(`Lời mời kết nối từ "${pendingNearbyInvite.fromName}"!`);
+    return;
+  }
+
+  if (msg.type === 'nearby_invite_delivered') {
+    showToast(`"${msg.peerName}" đã nhận lời mời — đang chờ chấp nhận...`);
+    return;
+  }
+
+  if (msg.type === 'nearby_invite_declined') {
+    showToast(`"${msg.peerName}" đã từ chối lời mời kết nối.`);
+    if ($('connectedScreen').classList.contains('hidden')) {
+      showPairingScreen();
+    }
     return;
   }
 
@@ -1157,6 +1186,23 @@ function bindEvents() {
 
   $('scanQrBtn').addEventListener('click', () => openQrScanner(handleScannedPairingText));
   $('closeQrModalBtn').addEventListener('click', closeQrScanner);
+  $('acceptNearbyInviteBtn')?.addEventListener('click', () => {
+    const inv = pendingNearbyInvite;
+    pendingNearbyInvite = null;
+    $('nearbyInviteModal').classList.add('hidden');
+    if (inv?.code) {
+      $('joinCodeInput').value = inv.code;
+      joinRoomWithCode(inv.code);
+    }
+  });
+  $('declineNearbyInviteBtn')?.addEventListener('click', () => {
+    const inv = pendingNearbyInvite;
+    pendingNearbyInvite = null;
+    $('nearbyInviteModal').classList.add('hidden');
+    if (inv?.fromPeerId && signalingMode === 'serverless' && serverlessClient) {
+      serverlessClient.declineNearbyInvite(inv.fromPeerId, inv.code).catch(() => {});
+    }
+  });
   $('closeLightboxBtn').addEventListener('click', closeMediaLightbox);
   $('mediaLightboxModal').addEventListener('click', (e) => {
     if (e.target === $('mediaLightboxModal')) closeMediaLightbox();

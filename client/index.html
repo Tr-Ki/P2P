@@ -547,6 +547,22 @@
       </div>
     </div>
 
+    <!-- Incoming Wi-Fi Radar Pairing Invite Modal -->
+    <div id="nearbyInviteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="nearbyInviteTitle">
+      <div class="modal-card">
+        <div class="row-gap" style="justify-content:space-between;">
+          <h3 id="nearbyInviteTitle" style="margin:0;font-size:16px;">Lời mời kết nối P2P cùng Wi-Fi</h3>
+        </div>
+        <p id="nearbyInviteText" style="margin:0;font-size:13.5px;color:var(--text-muted);line-height:1.5;">
+          Một thiết bị trên cùng mạng Wi-Fi muốn kết nối truyền file với bạn.
+        </p>
+        <div class="row-gap" style="justify-content:flex-end;margin-top:4px;">
+          <button type="button" class="btn btn-outline btn-sm" id="declineNearbyInviteBtn">Từ chối</button>
+          <button type="button" class="btn btn-sm" id="acceptNearbyInviteBtn">Chấp nhận kết nối</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Media Preview Lightbox Modal -->
     <div id="mediaLightboxModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="lightboxTitle">
       <div class="modal-card modal-lightbox">
